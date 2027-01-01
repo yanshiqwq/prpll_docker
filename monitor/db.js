@@ -33,6 +33,7 @@ function parseProgressLine(line, worker) {
     ts,
     worker,
     exponent: exp,
+    isCert,
     iteration,
     percent: total > 0 ? (iteration / total) * 100 : (iteration / exp) * 100,
     usPerIter: us > 0 ? us : null,
@@ -62,6 +63,7 @@ class HistoryDB {
         worker INTEGER NOT NULL,
         exponent INTEGER NOT NULL,
         iteration INTEGER NOT NULL,
+        is_cert INTEGER NOT NULL DEFAULT 0,
         percent REAL,
         us_per_iter INTEGER,
         iters_per_sec REAL
@@ -83,6 +85,13 @@ class HistoryDB {
     `);
     if (!this.db.prepare('PRAGMA table_info(import_cursor)').all().some(c => c.name === 'identity')) {
       this.db.exec('ALTER TABLE import_cursor ADD COLUMN identity TEXT');
+    }
+    if (!this.db.prepare('PRAGMA table_info(prp_points)').all().some(c => c.name === 'is_cert')) {
+      // Legacy PRP rows used iteration / exponent; CERT used its squaring count.
+      this.db.exec(`BEGIN IMMEDIATE;
+        ALTER TABLE prp_points ADD COLUMN is_cert INTEGER NOT NULL DEFAULT 0;
+        UPDATE prp_points SET is_cert=1 WHERE abs(percent - 100.0 * iteration / exponent) > 0.000001;
+        COMMIT;`);
     }
     return this;
   }
@@ -109,13 +118,13 @@ class HistoryDB {
   insertPoints(rows) {
     if (!this.db || !rows.length) return;
     const stmt = this.db.prepare(
-      `INSERT OR IGNORE INTO prp_points(ts, worker, exponent, iteration, percent, us_per_iter, iters_per_sec)
-       VALUES(?, ?, ?, ?, ?, ?, ?)`
+      `INSERT OR IGNORE INTO prp_points(ts, worker, exponent, iteration, percent, us_per_iter, iters_per_sec, is_cert)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?)`
     );
     this.db.exec('BEGIN');
     try {
       for (const r of rows) {
-        stmt.run(r.ts, r.worker, r.exponent, r.iteration, r.percent, r.usPerIter, r.itersPerSec);
+        stmt.run(r.ts, r.worker, r.exponent, r.iteration, r.percent, r.usPerIter, r.itersPerSec, r.isCert ? 1 : 0);
       }
       this.db.exec('COMMIT');
     } catch (e) {
@@ -221,10 +230,25 @@ class HistoryDB {
     if (!this.db) return [];
     const { worker = 0, exponent = null, sinceMs = null, untilMs = null, limit = 600 } = opts;
     let sql = `SELECT ts, exponent, percent, iters_per_sec FROM prp_points WHERE worker = ?`;
+    const typeFilter = opts.excludeCert ? ' AND is_cert=0' : '';
+    sql += typeFilter;
     const args = [worker];
     if (exponent != null) {
       sql += ` AND exponent = ?`;
       args.push(exponent);
+    }
+    const field = metric === 'speed' ? 'iters_per_sec' : 'percent';
+    // Two indexed seeks keep crossing segments even for an empty detail window.
+    if (opts.neighbors && sinceMs != null && untilMs != null) {
+      const result = this.queryPoints({ ...opts, neighbors: false }, metric);
+      const edge = (op, order, time) => this.db.prepare(
+        sql + ' AND ' + field + ' IS NOT NULL AND ts ' + op + ' ? ORDER BY ts ' + order + ' LIMIT 1'
+      ).get(...args, time);
+      const before = edge('<', 'DESC', sinceMs);
+      const after = edge('>', 'ASC', untilMs);
+      if (before) result.unshift([before.ts, before[field], before.exponent]);
+      if (after) result.push([after.ts, after[field], after.exponent]);
+      return result;
     }
     // Keep one indexed lower bound. With two ts >= constraints SQLite
     // can restart every sample at the start of the whole time window.
@@ -235,7 +259,6 @@ class HistoryDB {
       sql += ` AND ts <= ?`;
       args.push(untilMs);
     }
-    const field = metric === 'speed' ? 'iters_per_sec' : 'percent';
     sql += ' AND ' + field + ' IS NOT NULL';
     const asc = sql + ' ORDER BY ts ASC LIMIT ?';
     const points = this.db.prepare(asc).all(...args, limit + 1);
@@ -261,7 +284,7 @@ class HistoryDB {
     // seeks for its endpoints, avoiding a GROUP BY over the entire history.
     const next = this.db.prepare('SELECT exponent FROM prp_points WHERE worker=? AND exponent>? ORDER BY exponent LIMIT 1');
     const bounds = 'SELECT ts, exponent, percent, iters_per_sec FROM prp_points ' +
-      'WHERE worker=? AND exponent=? AND ts BETWEEN ? AND ? AND ' + field + ' IS NOT NULL ORDER BY ts ';
+      'WHERE worker=? AND exponent=? AND ts BETWEEN ? AND ?' + typeFilter + ' AND ' + field + ' IS NOT NULL ORDER BY ts ';
     const begin = this.db.prepare(bounds + 'ASC LIMIT 1');
     const end = this.db.prepare(bounds + 'DESC LIMIT 1');
     const key = p => p[0] + '/' + p[2];

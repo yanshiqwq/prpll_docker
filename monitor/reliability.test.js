@@ -378,3 +378,81 @@ test('chart color follows the exponent when preceding tasks leave the viewport',
   assert.equal(color('161050313'),color(161050313));
   assert.match(js,/segments\.push\(\{ exponent: exp, color: chartColor\(exp\)/);
 });
+
+test('CERT stays in storage but not in PRP plots, including window neighbors and sampled anchors', t => {
+  const db = createHistoryDB(':memory:',root);
+  t.after(() => db.close());
+  const log = 'gpuowl-99.log';
+  fs.writeFileSync(file(log), progress +
+    '20270102 02:57:20 123457 100 / 500 123456789abcdef0 2300\n' +
+    '20270102 02:57:40 123457 500 / 500 123456789abcdef0 2300\n' +
+    progress.replace('02:57','02:58'));
+  db.importLog(log,99);
+  for (const metric of ['progress','speed']) {
+    const all = db.queryPoints({worker:99},metric);
+    assert.equal(all.length,4);
+    const opts = {worker:99,excludeCert:true,neighbors:true,sinceMs:all[1][0],untilMs:all[2][0]};
+    assert.deepEqual(db.queryPoints(opts,metric),[all[0],all[3]]);
+  }
+  db.insertPoints(Array.from({length:100},(_,i)=>({worker:99,ts:i,iteration:i,percent:i,
+    exponent:i===50?103:101,isCert:i===50,usPerIter:1000,itersPerSec:1000})));
+  assert.ok(db.queryPoints({worker:99,excludeCert:true,limit:10},'progress').every(p=>p[2]!==103));
+});
+
+test('legacy database distinguishes CERT from PRP without discarding history', t => {
+  const name = file('legacy.sqlite');
+  const old = createHistoryDB(name,root);
+  old.db.exec('ALTER TABLE prp_points DROP COLUMN is_cert');
+  old.db.exec('INSERT INTO prp_points(ts,worker,exponent,iteration,percent) VALUES(1,0,101,101,100),(2,0,101,10,100)');
+  old.close();
+  const db = createHistoryDB(name,root);
+  t.after(()=>db.close());
+  assert.equal(db.queryPoints({},'progress').length,2);
+  assert.deepEqual(db.queryPoints({excludeCert:true},'progress'),[[1,100,101]]);
+});
+
+test('clip sparse segments on either edge and across an empty window without joining tasks', () => {
+  const js = fs.readFileSync(path.join(__dirname,'public/app.js'),'utf8');
+  const clip = new Function(js.slice(js.indexOf('function clipChartPoints'),js.indexOf('const hoverCharts'))+'return clipChartPoints')();
+  const pts = [[0,0,101],[100,50,101],[200,100,101]];
+  assert.deepEqual(clip(pts,[50,150]),[[50,25,101,true],pts[1],[150,75,101,true]]);
+  assert.deepEqual(clip(pts,[20,80]),[[20,10,101,true],[80,40,101,true]]);
+  assert.deepEqual(clip(pts,[0,100]),pts.slice(0,2));
+  assert.deepEqual(clip([pts[0],[100,50,103]],[20,80]),[]);
+});
+
+test('both chart hovers share a timestamp across widths, refresh, task changes and leave', () => {
+  const js = fs.readFileSync(path.join(__dirname,'public/app.js'),'utf8');
+  const ctx = new Proxy({measureText:()=>({width:10}),createLinearGradient:()=>({addColorStop(){}})},
+    {get:(obj,key)=>obj[key]??(()=>{})});
+  const canvas = width => ({clientWidth:width,style:{},getContext:()=>ctx,
+    getBoundingClientRect:()=>({left:0,top:0,bottom:220,height:220,width})});
+  const a=canvas(260), b=canvas(460), tip=()=>({style:{},offsetWidth:100,offsetHeight:40});
+  const p=tip(), s=tip();
+  const draw = new Function('$',`
+    const window={}, timeline={generation:0}, chartRange='all', chartRangeMs=()=>Infinity,
+      syncTimeline=()=>{}, chartEmptyNote=()=>'', getComputedStyle=()=>({getPropertyValue:()=>''}),
+      document={}, fmtDateTime=String, fmtNumCompact=String, fmtClock=String, esc=String;
+    ${js.slice(js.indexOf('function clipChartPoints'),js.indexOf('async function loadMersenne'))}
+    return drawCharts;`)(id=>({'#progressChart':a,'#speedChart':b,'#progressTip':p,'#speedTip':s})[id]);
+  const history={progress:[[0,0,101],[50,20,101],[100,40,101]],speed:[[0,300,101],[100,400,101]]};
+  const data={workers:[{worker:0,history}]};
+  draw(data);
+  a.onmousemove({clientX:148,clientY:80});
+  assert.match(p.innerHTML,/tip-title">50<.*20.00%/);
+  assert.match(s.innerHTML,/tip-title">50<.*≈350/);
+  draw(data);
+  assert.equal(s.style.display,'block');
+  b.onmousemove({clientX:448,clientY:60});
+  assert.match(p.innerHTML,/tip-title">100<.*40.00%/);
+  b.onmouseleave();
+  assert.equal(p.style.display,'none');
+  assert.equal(s.style.display,'none');
+  history.speed.forEach(pt=>pt[2]=103);
+  draw(data);
+  a.onmousemove({clientX:148,clientY:80});
+  assert.equal(s.style.display,'none');
+  draw({workers:[]});
+  assert.equal(p.style.display,'none');
+  assert.equal(a.onmousemove,null);
+});

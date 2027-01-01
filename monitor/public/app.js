@@ -643,7 +643,7 @@
     timeline.failed = false;
     if (statusData) drawCharts(statusData.prpll);
     if (!view) return;
-    const params = new URLSearchParams({ from: view[0], to: view[1], worker: timeline.worker });
+    const params = new URLSearchParams({ from: view[0], to: view[1], worker: timeline.worker, neighbors: 1 });
     if (chartRange === 'cur' && timeline.exponent) params.set('exponent', timeline.exponent);
     timeline.timer = setTimeout(async () => {
       if (id !== timeline.generation) return;
@@ -750,17 +750,55 @@
     }
   }
 
+  // Clip the polyline, not just its samples. Flag generated endpoints so they
+  // never look like measured values or contribute to the sample average.
+  function clipChartPoints(points, [start, end]) {
+    const out = [];
+    let prev;
+    for (const p of points) {
+      if (prev && prev[2] === p[2]) {
+        for (const t of [start, end]) {
+          if (prev[0] < t && t < p[0]) {
+            const ratio = (t - prev[0]) / (p[0] - prev[0]);
+            out.push([t, prev[1] + (p[1] - prev[1]) * ratio, p[2], true]);
+          }
+        }
+      }
+      if (p[0] > end) break;
+      if (p[0] >= start) out.push(p);
+      prev = p;
+    }
+    return out;
+  }
+
+  const hoverCharts = new Map();
+  let hoverPointer = null;
+
+  function clearHover() {
+    hoverPointer = null;
+    for (const show of hoverCharts.values()) show(null);
+  }
+
   function drawCharts(prpll) {
-    const worker = prpll.workers && prpll.workers[0];
+    hoverCharts.clear();
+    let worker = prpll.workers && prpll.workers[0];
     if (!worker) {
       timeline.bounds = timeline.view = null;
       syncTimeline();
+      hoverPointer = null;
+      for (const id of ['progress', 'speed']) {
+        const canvas = $('#' + id + 'Chart');
+        canvas.onmousemove = canvas.onmouseleave = null;
+        $('#' + id + 'Tip').style.display = 'none';
+      }
       drawEmptyChart($('#progressChart'), '暂无数据');
       drawEmptyChart($('#speedChart'), '暂无数据');
       return;
     }
     const progress = worker.history ? worker.history.progress : [];
     const speed = worker.history ? worker.history.speed : [];
+    // During a CERT the status card follows the live log, while the charts stay on PRP.
+    if (worker.total) worker = { ...worker, exponent: progress.at(-1)?.[2], itersPerSec: speed.at(-1)?.[1] };
     const since = Date.now() - chartRangeMs();
     let progInRange = progress.filter((p) => p[0] >= since);
     let speedInRange = speed.filter((p) => p[0] >= since);
@@ -780,16 +818,13 @@
       timeline.bounds = progInRange.length > 1 && progInRange.at(-1)[0] > progInRange[0][0]
         ? [progInRange[0][0], progInRange.at(-1)[0]] : null;
     } else {
-      const inside = p => p[0] >= timeline.view[0] && p[0] <= timeline.view[1];
-      // During a drag, keep the overlapping high-resolution points visible
-      // while the debounced request for the new interval is pending.
       const visible = (metric, base) => {
-        if (timeline.detail) return timeline.detail[metric];
-        const overlap = timeline.preview?.[metric]?.filter(inside);
-        if (!overlap?.length) return base.filter(inside);
-        const a = overlap[0][0], b = overlap.at(-1)[0];
-        return [...base.filter(p => inside(p) && p[0] < a), ...overlap,
-          ...base.filter(p => inside(p) && p[0] > b)];
+        if (timeline.detail) return clipChartPoints(timeline.detail[metric], timeline.view);
+        const preview = timeline.preview?.[metric];
+        if (!preview?.length) return clipChartPoints(base, timeline.view);
+        const a = preview[0][0], b = preview.at(-1)[0];
+        return clipChartPoints([...base.filter(p => p[0] < a), ...preview,
+          ...base.filter(p => p[0] > b)], timeline.view);
       };
       progInRange = visible('progress', progInRange);
       speedInRange = visible('speed', speedInRange);
@@ -814,6 +849,13 @@
       emptyText: chartEmptyNote(worker, speedInRange),
       showAvg: true,
     });
+    // Recompute against fresh points on automatic refresh.
+    if (hoverPointer) {
+      const { canvas, clientX, clientY } = hoverPointer;
+      hoverPointer = null;
+      const rect = canvas.getBoundingClientRect();
+      if (clientY >= rect.top && clientY <= rect.bottom) canvas.onmousemove?.({ clientX, clientY });
+    }
   }
 
   function drawEmptyChart(canvas, text) {
@@ -883,9 +925,9 @@
       const exp = p[2] != null ? p[2] : null;
       const last = segments[segments.length - 1];
       if (last && last.exponent === exp) {
-        last.pts.push([p[0], p[1]]);
+        last.pts.push(p);
       } else {
-        segments.push({ exponent: exp, color: chartColor(exp), pts: [[p[0], p[1]]] });
+        segments.push({ exponent: exp, color: chartColor(exp), pts: [p] });
       }
     }
 
@@ -921,14 +963,13 @@
         let sum = 0;
         let cnt = 0;
         for (const p of seg.pts) {
-          if (p[1] != null) { sum += p[1]; cnt++; }
+          if (!p[3] && p[1] != null) { sum += p[1]; cnt++; }
         }
         seg.avg = cnt ? sum / cnt : null;
       }
     }
 
-    /** 核心渲染；hoverX 为鼠标所在像素 x（可为 null） */
-    function render(hoverX) {
+    function render(hit) {
       ctx.clearRect(0, 0, w, h);
 
       // 网格与坐标轴
@@ -1004,54 +1045,30 @@
         ctx.stroke();
         // 末点
         const last = seg.pts[seg.pts.length - 1];
+        if (last[3]) return;
         ctx.fillStyle = c;
         ctx.beginPath();
         ctx.arc(x(last[0]), y(last[1]), 3.5, 0, Math.PI * 2);
         ctx.fill();
       });
 
-      // 悬停：垂直虚线直接对齐最近采样点 + 当前任务值标记（GPU 同一时间只跑一个任务）
-      if (hoverX != null) {
-        const hoverT = t0 + ((hoverX - padL) / iw) * span;
-
-        // 只处理 hoverT 落在该任务时间范围内的那个任务
-        for (const seg of segments) {
-          if (seg.pts.length < 2) continue;
-          if (hoverT < seg.pts[0][0] || hoverT > seg.pts[seg.pts.length - 1][0]) continue;
-
-          // 找到 hoverT 所在区间的左端点 idx（pts[idx].t <= hoverT < pts[idx+1].t）
-          let idx = nearestIdx(seg.pts, hoverT);
-          if (idx < 0) continue;
-          if (seg.pts[idx][0] > hoverT) idx = Math.max(0, idx - 1);
-          const i0 = idx;
-          const i1 = Math.min(seg.pts.length - 1, i0 + 1);
-          const p0 = seg.pts[i0];
-          const p1 = seg.pts[i1];
-
-          // 最近采样点（竖线对齐它的 x，并在该点画实心标记）
-          const np = Math.abs(hoverT - p0[0]) <= Math.abs(p1[0] - hoverT) ? p0 : p1;
-          const nx = x(np[0]);
-          const ny = y(np[1]);
-
-          // 垂直虚线：对齐最近采样点
-          ctx.strokeStyle = cssVar('--mdui-color-on-surface');
-          ctx.setLineDash([3, 3]);
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(nx, padT);
-          ctx.lineTo(nx, h - padB);
-          ctx.stroke();
-          ctx.setLineDash([]);
-
-          // 采样点标记
-          ctx.fillStyle = seg.color;
-          ctx.beginPath();
-          ctx.arc(nx, ny, 4.5, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.strokeStyle = '#fff';
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
-        }
+      if (hit) {
+        const nx = x(hit.time);
+        ctx.strokeStyle = cssVar('--mdui-color-on-surface');
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(nx, padT);
+        ctx.lineTo(nx, h - padB);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = hit.seg.color;
+        ctx.beginPath();
+        ctx.arc(nx, y(hit.value), 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
       }
 
       // 图例（左上角）：每段颜色 + M 指数
@@ -1097,64 +1114,55 @@
 
     render(null);
 
-    // 悬停交互：垂直虚线 + tooltip（任务名 / 时间 / 各任务纵坐标值）
-    if (tipEl) {
-      canvas.onmousemove = (e) => {
-        if (timeline.dragging) return;
-        const rect = canvas.getBoundingClientRect();
-        const mx = e.clientX - rect.left;
-        if (mx < padL || mx > w - padR) {
-          canvas.style.cursor = timeline.dragging === canvas ? 'grabbing' : timeline.view ? 'grab' : 'default';
-          tipEl.style.display = 'none';
-          render(null);
-          return;
-        }
-        canvas.style.cursor = timeline.view ? 'grab' : 'crosshair';
-        render(mx);
-        const hoverT = t0 + ((mx - padL) / iw) * span;
-        // 组装 tooltip 内容：同一时间只显示正在执行的那个任务（GPU 单任务）
-        const rows = [];
-        let tipTs = hoverT; // 默认鼠标位置时间；有采样点时用最近采样点时间（与竖线对齐）
-        for (const seg of segments) {
-          if (seg.pts.length < 2) continue;
-          if (hoverT < seg.pts[0][0] || hoverT > seg.pts[seg.pts.length - 1][0]) continue;
-          const idx = nearestIdx(seg.pts, hoverT);
-          if (idx < 0) continue;
-          const p = seg.pts[idx];
-          tipTs = p[0];
-          const name = seg.exponent != null ? `M${fmtNumCompact(seg.exponent)}` : (opts.label || '');
-          const vText = opts.valueFmt ? opts.valueFmt(p[1]) : p[1].toFixed(2);
-          rows.push(
-            `<div class="tip-row"><span class="tip-dot" style="background:${seg.color}"></span>` +
-              `<span>${esc(name)}</span><span style="margin-left:auto;font-weight:600">${esc(vText)}</span></div>`
-          );
-        }
-        if (!rows.length) {
-          tipEl.style.display = 'none';
-          return;
-        }
-        tipEl.innerHTML =
-          `<div class="tip-title">${esc(fmtDateTime(tipTs))}</div>` + rows.join('');
-        // 定位：优先放右侧，超出右边界则左移；垂直方向跟随鼠标避免遮挡
-        tipEl.style.display = 'block';
-        const tipW = tipEl.offsetWidth;
-        const tipH = tipEl.offsetHeight;
-        let left = mx + 14;
-        if (left + tipW > w - 4) left = mx - tipW - 14;
-        tipEl.style.left = Math.max(4, left) + 'px';
-        let top = e.clientY - canvas.getBoundingClientRect().top + 12;
-        if (top + tipH > h - 4) top = h - tipH - 4;
-        tipEl.style.top = Math.max(4, top) + 'px';
-      };
-      canvas.onmouseleave = () => {
-        canvas.style.cursor = timeline.dragging === canvas ? 'grabbing' : timeline.view ? 'grab' : 'default';
-        tipEl.style.display = 'none';
-        render(null);
-      };
-    } else {
-      canvas.onmousemove = null;
-      canvas.onmouseleave = null;
+    if (!tipEl) return;
+
+    // Snap once on the source chart. Only interpolate inside the matching task.
+    function sample(time, source = null) {
+      const seg = segments.find(s => (!source || s.exponent === source.seg.exponent) &&
+        s.pts.length && time >= s.pts[0][0] && time <= s.pts.at(-1)[0]);
+      if (!seg) return null;
+      const pts = seg.pts;
+      const i = nearestIdx(pts, time);
+      const [ts, value] = pts[i];
+      if (ts === time || (!source && !pts[i][3])) return { seg, time: ts, value, estimated: pts[i][3] };
+      const [otherT, otherV] = pts[ts < time ? i + 1 : i - 1];
+      return { seg, time, value: value + (otherV - value) * (time - ts) / (otherT - ts), estimated: true };
     }
+
+    hoverCharts.set(canvas, (source, fraction) => {
+      const hit = source && (segments.includes(source.seg) ? source : sample(source.time, source));
+      render(hit);
+      if (!hit) {
+        tipEl.style.display = 'none';
+        return;
+      }
+      const { seg, time, value, estimated } = hit;
+      const name = seg.exponent != null ? `M${fmtNumCompact(seg.exponent)}` : (opts.label || '');
+      const text = opts.valueFmt ? opts.valueFmt(value) : value.toFixed(2);
+      tipEl.innerHTML =
+        `<div class="tip-title">${esc(fmtDateTime(time))}</div>` +
+        `<div class="tip-row"><span class="tip-dot" style="background:${seg.color}"></span>` +
+        `<span>${esc(name)}</span><span style="margin-left:auto;font-weight:600">${estimated ? '≈' : ''}${esc(text)}</span></div>`;
+      tipEl.style.display = 'block';
+      const mx = x(time);
+      const left = mx + 14 + tipEl.offsetWidth > w - 4 ? mx - tipEl.offsetWidth - 14 : mx + 14;
+      tipEl.style.left = Math.max(4, left) + 'px';
+      tipEl.style.top = Math.max(4, Math.min(fraction * h + 12, h - tipEl.offsetHeight - 4)) + 'px';
+    });
+    canvas.onmouseleave = () => {
+      canvas.style.cursor = timeline.dragging === canvas ? 'grabbing' : timeline.view ? 'grab' : 'default';
+      clearHover();
+    };
+    canvas.onmousemove = ({ clientX, clientY }) => {
+      if (timeline.dragging) return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = (clientX - rect.left) * w / rect.width;
+      if (mx < padL || mx > w - padR || iw <= 0) return canvas.onmouseleave();
+      canvas.style.cursor = timeline.view ? 'grab' : 'crosshair';
+      hoverPointer = { canvas, clientX, clientY };
+      const source = sample(t0 + ((mx - padL) / iw) * span);
+      for (const show of hoverCharts.values()) show(source, (clientY - rect.top) / rect.height);
+    };
   }
 
   /** #rrggbb -> rgba() */

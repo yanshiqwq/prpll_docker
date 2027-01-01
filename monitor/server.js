@@ -404,11 +404,7 @@ function parseGpuowlLog(name) {
       // 证书验证完成行（迭代 == 总数）也记入"最近校验"
       if (lastProgress.ok) lastOk = lastProgress;
 
-      // 历史点（按当前指数），CERT 以 squarings 总数计算百分比
-      if (currentExponent) {
-        progressHistory.push([ts, total > 0 ? (iteration / total) * 100 : 0, exp]);
-        if (us > 0) speedHistory.push([ts, 1e6 / us, exp]);
-      }
+      // Keep CERT status and results, but never mix it into the PRP chart fallback.
       continue;
     }
 
@@ -503,8 +499,11 @@ function parseGpuowlLog(name) {
 const chartCache = new Map();
 function chartHistory(w, range) {
   const hours = { '3h': 3, '24h': 24, '7d': 168 }[range];
-  const opts = { worker: w.worker, limit: 600 };
-  if (range === 'cur') opts.exponent = w.exponent;
+  const opts = { worker: w.worker, limit: 600, excludeCert: true };
+  if (range === 'cur') {
+    opts.exponent = w.total ? w.history.progress.at(-1)?.[2] ??
+      historyDb.queryPoints({ worker: w.worker, excludeCert: true, limit: 2 }, 'progress').at(-1)?.[2] : w.exponent;
+  }
   if (hours) opts.sinceMs = Date.now() - hours * 3600000;
   const key = w.worker + '/' + range;
   const saved = chartCache.get(key);
@@ -1516,7 +1515,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: '无效的图表区间' });
         return;
       }
-      const opts = { worker, exponent, sinceMs: from, untilMs: to, limit: 900 };
+      const opts = { worker, exponent, sinceMs: from, untilMs: to, limit: 900, excludeCert: true, neighbors: params.get('neighbors') === '1' };
       sendJson(res, 200, {
         progress: historyDb.queryPoints(opts, 'progress'),
         speed: historyDb.queryPoints(opts, 'speed'),

@@ -20,6 +20,8 @@ const mersenne = require('./mersenne');
 
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
 const STATE_FILE = '.monitor-queue.json';
+// Only used under the state lock. Renaming this file is the commit point.
+const STAGED_QUEUE = '.monitor-queue.staged';
 const LOCK_WAIT_MS = 20000;
 const DOCKER_SOCKET = process.env.DOCKER_SOCKET || '/var/run/docker.sock';
 const PRPLL_CONTAINER = process.env.PRPLL_CONTAINER || '';
@@ -135,14 +137,22 @@ async function withLock(filePath, fn) {
 
 // Same-directory replacement prevents truncated queue/state files on write failure.
 function atomicWrite(file, text, beforeCommit) {
-  const tmp = file + '.' + process.pid + '.tmp';
+  const tmp = beforeCommit ? dataPath(STAGED_QUEUE) : file + '.' + process.pid + '.tmp';
+  let recorded = false;
   try {
     const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : 0o600;
     fs.writeFileSync(tmp, text, { flush: true, mode });
-    if (beforeCommit) beforeCommit(fs.statSync(tmp).ino);
+    if (beforeCommit) {
+      beforeCommit();
+      recorded = true;
+    }
     fs.renameSync(tmp, file);
   } finally {
-    try { fs.unlinkSync(tmp); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    // Failed queue replacement must leave its staging file in place, even
+    // when there is no space to write a rollback record.
+    if (!recorded) {
+      try { fs.unlinkSync(tmp); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    }
   }
 }
 
@@ -158,17 +168,22 @@ function readState(recover = false) {
   // A move commits at the atomic queue rename. Recover an interrupted final
   // state write without replaying an append or deleting a different AID.
   if (state.pending) {
-    const { item, resuming, nextInode, previousInode } = state.pending;
+    const { item, resuming, staged, nextInode } = state.pending;
+    const tmp = dataPath(STAGED_QUEUE);
+    // For new transactions, the queue itself can be consumed or replaced
+    // any number of times after commit. Only our own rename removes tmp.
     const file = dataPath(item.file);
-    const inode = fs.existsSync(file) ? fs.statSync(file).ino : null;
-    // A resumed task may already have been consumed by the worker. Only an
-    // unchanged original queue proves that its replacement did not commit.
-    const committed = inode === nextInode || (resuming && inode !== previousInode);
-    const present = committed ? resuming : readLines(file).some(l => l.trim() === item.line);
-    state.paused = state.paused.filter(p => p.line !== item.line);
-    if (!present) state.paused.push(item);
+    const committed = staged ? !fs.existsSync(tmp) :
+      fs.existsSync(file) && fs.statSync(file).ino === nextInode;
+    if (committed) {
+      state.paused = state.paused.filter(p => p.line !== item.line);
+      if (!resuming) state.paused.push(item);
+    }
     delete state.pending;
-    if (recover) writeState(state);
+    if (recover) {
+      writeState(state);
+      if (staged && !committed) fs.unlinkSync(tmp);
+    }
   }
   return state;
 }
@@ -179,10 +194,8 @@ function writeState(state) {
 
 function moveTask(state, item, lines) {
   const resuming = state.paused.some(p => p.line === item.line);
-  writeLines(dataPath(item.file), lines, nextInode => {
-    const file = dataPath(item.file);
-    const previousInode = fs.existsSync(file) ? fs.statSync(file).ino : null;
-    writeState({ ...state, pending: { item, resuming, nextInode, previousInode } });
+  writeLines(dataPath(item.file), lines, () => {
+    writeState({ ...state, pending: { item, resuming, staged: true } });
   });
   // A pending record is already durable. Finish cleanup on the next mutation
   // if the disk fills between the two renames.

@@ -280,3 +280,21 @@ test('log filtering, clear and incremental append stay in sync',()=>{
   assert.doesNotMatch(cfg.preEl.innerHTML,/first|second|无匹配/);
   assert.match(cfg.preEl.innerHTML,/new message/);
 });
+
+test('external queue replacement after failed resume keeps the original task paused',async t=>{
+  await tasks.addTasks(line());
+  await tasks.pauseTask(101);
+  const rename=fs.renameSync;
+  const mock=t.mock.method(fs,'renameSync',(from,to)=>{
+    if (to===work) throw new Error('queue rename failed');
+    return rename(from,to);
+  });
+  assert.equal((await tasks.resumeTask(101)).ok,false);
+  mock.mock.restore();
+  fs.writeFileSync(work+'.external',line('B',103)+'\n');
+  fs.renameSync(work+'.external',work);
+  assert.deepEqual(paused(),[line()]);
+  assert.equal((await tasks.resumeTask(101)).ok,true);
+  assert.deepEqual(queued(),[line('B',103),line()]);
+  assert.deepEqual(paused(),[]);
+});

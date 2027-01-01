@@ -563,7 +563,30 @@ body {
 
 /* ================= 历史任务表格 ================= */
 .history-card {
-  min-height: 420px;
+  box-sizing: border-box;
+  min-height: 0;
+  height: calc(100vh - 172px);
+  height: calc(100dvh - 172px);
+}
+.history-card .log-toolbar { flex: none; }
+.history-card .table-wrap {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+@media (max-width: 640px) {
+  .history-card {
+    height: calc(100vh - 100px);
+    height: calc(100dvh - 100px);
+  }
+}
+@media (max-height: 520px) {
+  .history-card { padding: 8px; }
+  .history-card .log-toolbar, .history-card .log-toolbar-left,
+  .history-card .log-toolbar-right { gap: 4px; }
+  .history-card .log-toolbar { margin-bottom: 4px; }
+  .history-card .log-filter { width: min(200px, 100%); }
 }
 
 .chip-group {
@@ -756,8 +779,10 @@ body {
 }
 
 .log-card {
-  height: calc(100vh - 190px);
-  min-height: 420px;
+  box-sizing: border-box;
+  height: calc(100vh - 172px);
+  height: calc(100dvh - 172px);
+  min-height: 0;
   display: flex;
   flex-direction: column;
 }
@@ -1321,7 +1346,8 @@ body {
   }
 
   .log-card {
-    height: calc(100vh - 210px);
+    height: calc(100vh - 100px);
+    height: calc(100dvh - 100px);
   }
 
   .log-filter {
@@ -1365,4 +1391,101 @@ body {
     text-align: center;
     padding: 5px 4px;
   }
+}
+
+
+/* Stack the assignment list below the metrics, even on two-card grids. */
+#apnBody, #pnBody, #pnStats {
+  grid-template-columns: minmax(0, 1fr);
+}
+.panel-card { min-width: 0; }
+#apnBody, #pnAssignList, .grid-charts .panel-card {
+  container-type: inline-size;
+}
+@container (max-width: 385px) {
+  #apnBody .sub-row, #pnAssignList .assign-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 4px 10px;
+  }
+  #apnBody .right, #pnAssignList .right {
+    grid-column: 2;
+    text-align: left;
+  }
+  #apnBody .kv-list--2 { grid-template-columns: 1fr; }
+}
+@container (max-width: 510px) {
+  .card-head:has(.chart-range) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .chart-range { justify-content: space-between; }
+}
+@media (max-width: 440px) {
+  .log-toolbar-left, .log-toolbar-right { min-width: 0; max-width: 100%; }
+  .log-select, .log-filter { min-width: 0; max-width: 100%; }
+  .sub-row .main .t2 { overflow-wrap: anywhere; }
+
+  .history-card .table-wrap::before {
+    content: '左右滑动查看完整记录';
+    display: block;
+    position: sticky;
+    left: 0;
+    padding: 6px 10px;
+    font-size: 0.75rem;
+    color: rgb(var(--mdui-color-on-surface-variant));
+  }
+}
+@media (max-width: 345px) {
+  .app-title { font-size: 0.95rem; }
+  .task-row { flex-wrap: wrap; }
+  .task-row .main { min-width: 110px; }
+  .task-actions { margin-left: auto; }
+}
+
+#taskFiles, #taskPaused {
+  max-height: min(55dvh, 580px);
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+#taskFiles .sub-list-title {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px 0;
+  background-color: rgb(var(--mdui-color-surface-container-low));
+}
+.page:has(.history-card, .log-card) { padding-bottom: 8px; }
+.log-card .log-toolbar {
+  flex: none;
+  overflow: auto;
+  max-height: 60%;
+}
+.log-toolbar > *, .log-wrap { min-width: 0; }
+.log-status { overflow-wrap: anywhere; }
+@media (max-height: 520px) {
+  .page:has(.history-card, .log-card) { padding-block: 6px; }
+  .log-card { padding: 8px; }
+  .log-card .log-toolbar, .log-card .log-toolbar-left,
+  .log-card .log-toolbar-right { gap: 4px; }
+  .log-card .log-toolbar { margin-bottom: 4px; max-height: 46%; }
+  .log-card .log-filter { width: min(210px, 100%); }
+  .list-scroll { max-height: 60dvh; }
+}
+@media (min-width: 641px) and (max-width: 900px) {
+  .main-tabs mdui-tab { font-size: 0.78rem; }
+  .history-card, .log-card { height: calc(100dvh - 188px); }
+}
+
+@media (max-height: 520px) {
+  /* Leave room for the rows and scrollbar on landscape phones. */
+  .main-tabs > mdui-tab, #menuBtn, .clock { display: none; }
+  .drawer-btn { display: inline-flex; }
+  .nav-drawer { display: flex; }
+  .nav-drawer-list { overflow-y: auto; }
+  .drawer-scrim { display: block; }
+  .history-card, .log-card { height: calc(100dvh - 84px); }
+  .history-card .log-toolbar { max-height: 48%; overflow: auto; }
+  .log-card .log-toolbar { max-height: 48%; }
+  #taskFiles, #taskPaused { max-height: 36dvh; }
 }

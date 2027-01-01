@@ -146,7 +146,7 @@ function atomicWrite(file, text, beforeCommit) {
   }
 }
 
-function readState() {
+function readState(recover = false) {
   let state;
   try {
     state = JSON.parse(fs.readFileSync(dataPath(STATE_FILE), 'utf8'));
@@ -158,13 +158,17 @@ function readState() {
   // A move commits at the atomic queue rename. Recover an interrupted final
   // state write without replaying an append or deleting a different AID.
   if (state.pending) {
-    const { item, resuming, nextInode } = state.pending;
+    const { item, resuming, nextInode, previousInode } = state.pending;
     const file = dataPath(item.file);
-    const committed = fs.existsSync(file) && fs.statSync(file).ino === nextInode;
+    const inode = fs.existsSync(file) ? fs.statSync(file).ino : null;
+    // A resumed task may already have been consumed by the worker. Only an
+    // unchanged original queue proves that its replacement did not commit.
+    const committed = inode === nextInode || (resuming && inode !== previousInode);
     const present = committed ? resuming : readLines(file).some(l => l.trim() === item.line);
     state.paused = state.paused.filter(p => p.line !== item.line);
     if (!present) state.paused.push(item);
     delete state.pending;
+    if (recover) writeState(state);
   }
   return state;
 }
@@ -176,7 +180,9 @@ function writeState(state) {
 function moveTask(state, item, lines) {
   const resuming = state.paused.some(p => p.line === item.line);
   writeLines(dataPath(item.file), lines, nextInode => {
-    writeState({ ...state, pending: { item, resuming, nextInode } });
+    const file = dataPath(item.file);
+    const previousInode = fs.existsSync(file) ? fs.statSync(file).ino : null;
+    writeState({ ...state, pending: { item, resuming, nextInode, previousInode } });
   });
   // A pending record is already durable. Finish cleanup on the next mutation
   // if the disk fills between the two renames.
@@ -185,7 +191,12 @@ function moveTask(state, item, lines) {
 
 /** 状态文件读写加锁，避免并发暂停/恢复互相覆盖 */
 function withStateLock(fn) {
-  return withLock(dataPath(STATE_FILE), fn);
+  return withLock(dataPath(STATE_FILE), () => {
+    // Finish a previous interrupted transaction before changing the queue
+    // inode again. If recovery cannot be persisted, leave both files alone.
+    readState(true);
+    return fn();
+  });
 }
 
 // ---------------------------------------------------------------- 任务行解析
@@ -349,6 +360,7 @@ async function cancelTask(exponent, unreserve = false, immediate = false) {
   // 先取消 PrimeNet 分配，成功后才删除本地任务行，避免留下"僵尸分配"
   let primeNet = null;
   if (unreserve) {
+    await withStateLock(() => {}); // persist pending state before external cancellation
     primeNet = await mersenne.unreserveByAid(parsed.aid, getComputerGuid());
     // 取消成功后清掉 PrimeNet 抓取缓存，避免面板继续显示旧分配
     if (primeNet && primeNet.ok) mersenne.clearCache();

@@ -19,6 +19,7 @@
   let histTypeFilter = 'ALL';
   let tasksData = null;
   let taskRequest = 0;
+  let taskViewKey = '';
   let cancelTarget = null;
   let pauseTarget = null;
   let pendingCancel = null;
@@ -1138,7 +1139,8 @@
       .filter((r) => {
         if (!keyword) return true;
         return (
-          String(r.exponent || '').includes(keyword) ||
+          (/^m?[\d,\s]+$/i.test(keyword) &&
+            String(r.exponent || '').includes(keyword.replace(/[m,\s]/gi, ''))) ||
           String(r.residue || '').toLowerCase().includes(keyword) ||
           String(r.computer || '').toLowerCase().includes(keyword) ||
           String(r.date || '').includes(keyword)
@@ -1186,14 +1188,21 @@
       });
     });
 
-    $('#histFilter').addEventListener('input', renderHistoryTable);
+    const viewport = $('#histBody').closest('.table-wrap');
+    viewport.tabIndex = 0;
+    viewport.setAttribute('aria-label', '历史任务，可上下左右滚动');
+    const filterHistory = () => {
+      renderHistoryTable();
+      viewport.scrollTop = 0;
+    };
+    $('#histFilter').addEventListener('input', filterHistory);
     $('#histTypeFilter').addEventListener('click', (e) => {
       const chip = e.target.closest('.type-chip');
       if (!chip) return;
       document.querySelectorAll('#histTypeFilter .type-chip').forEach((c) => c.classList.remove('active'));
       chip.classList.add('active');
       histTypeFilter = chip.dataset.type;
-      renderHistoryTable();
+      filterHistory();
     });
 
     // 导出 CSV（带 BOM，Excel 可直接打开中文）
@@ -1231,10 +1240,15 @@
       const data = await res.json();
       if (id !== taskRequest) return;
       if (!data.ok) throw new Error(data.error || '队列不可用');
+      const key = JSON.stringify([data, statusData?.prpll?.workers?.map(w => [w.exponent, w.running])]);
       tasksData = data;
-      renderTasks();
+      if (key !== taskViewKey) {
+        renderTasks();
+        taskViewKey = key;
+      }
     } catch (e) {
       if (id !== taskRequest) return;
+      taskViewKey = '';
       const box = $('#taskFiles');
       if (box) box.innerHTML = `<div class="empty">无法获取任务队列：${esc(e.message)}</div>`;
     }
@@ -1354,12 +1368,16 @@
   }
 
   async function apiTask(action, payload) {
-    const res = await fetch(`/api/tasks/${action}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return res.json();
+    try {
+      const res = await fetch('/api/tasks/' + action, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      return await res.json();
+    } catch (e) {
+      return { ok: false, error: '未能确认操作结果，请先检查队列再重试。' + e.message };
+    }
   }
 
   function showTaskResult(r, okMsg) {
@@ -1389,11 +1407,23 @@
         mdui.snackbar({ message: '请输入至少一行任务' });
         return;
       }
-      const r = await apiTask('add', { lines });
-      $('#addTaskDialog').open = false;
-      showTaskResult(r, `已添加 ${(r.added || []).length} 个任务`);
-      if (r.invalid && r.invalid.length && window.mdui) {
-        mdui.snackbar({ message: `${r.invalid.length} 行无效：${r.invalid[0]}` });
+      const btn = $('#addTaskConfirm');
+      if (btn.loading) return;
+      btn.loading = true;
+      try {
+        const r = await apiTask('add', { lines });
+        if (!r.ok) {
+          showTaskResult(r);
+        } else if (r.invalid?.length) {
+          const rejected = r.invalid.map(l => l.replace(/（指数已存在）$/, ''));
+          $('#addTaskInput').value = rejected.join('\n');
+          mdui.snackbar({ message: '已添加 ' + r.added.length + ' 个，保留 ' + rejected.length + ' 行无效或重复的任务供修改' });
+        } else {
+          $('#addTaskDialog').open = false;
+          showTaskResult(r, '已添加 ' + r.added.length + ' 个任务');
+        }
+      } finally {
+        btn.loading = false;
       }
       loadTasks();
     });
@@ -1436,7 +1466,7 @@
         unreserve,
         immediate,
       });
-      const base = `已取消 M${fmtNum(r.exponent || exp)}${immediate && r.prpll ? '（立即生效）' : ''}`;
+      const base = `已取消 M${fmtNum(r.exponent || exp)}${immediate && r.prpll?.ok ? '（立即生效）' : ''}`;
       showTaskResult(r, base);
       if (r && r.primeNet && r.primeNet.ok) {
         mdui.snackbar({ message: '已在 PrimeNet 取消分配（服务器同步可能稍有延迟）' });
@@ -1466,7 +1496,7 @@
       $('#pauseTaskDialog').open = false;
       pauseTarget = null;
       const r = await apiTask('pause', { exponent: exp, immediate });
-      showTaskResult(r, `已暂停 M${fmtNum(exp)}${immediate && r.prpll ? '（立即生效）' : ''}，可在暂停列表恢复`);
+      showTaskResult(r, `已暂停 M${fmtNum(exp)}${immediate && r.prpll?.ok ? '（立即生效）' : ''}，可在暂停列表恢复`);
       if (r && r.prpll && !r.prpll.ok) {
         mdui.snackbar({ message: '任务已暂停，但无法中断 PRPLL：' + (r.prpll.error || '未知错误') });
       } else if (r && r.prpll && r.prpll.note && window.mdui) {
@@ -1659,27 +1689,26 @@
 
     const render = () => {
       const keyword = filterEl.value.trim();
-      const hl = keyword ? new RegExp(escapeRegExp(keyword), 'gi') : null;
-      const visible = snapshot.filter((l) => curLevel === 'ALL' || l.level === curLevel);
-      const html = visible
-        .map((l) => {
-          let text = esc(l.text);
-          if (hl) {
-            const replaced = text.replace(hl, (m) => `<mark>${m}</mark>`);
-            if (replaced !== text) text = replaced;
-          }
-          return `<span class="log-line ${l.level}">${text}</span>`;
-        })
-        .join('\n');
+      const visible = snapshot.filter(l =>
+        (curLevel === 'ALL' || l.level === curLevel) &&
+        (!keyword || l.text.toLowerCase().includes(keyword.toLowerCase())));
+      const pattern = keyword ? new RegExp('(' + escapeRegExp(keyword) + ')', 'gi') : null;
+      const html = visible.map(l => {
+        const text = pattern ? l.text.split(pattern).map((s,i) =>
+          i % 2 ? '<mark>' + esc(s) + '</mark>' : esc(s)).join('') : esc(l.text);
+        return '<span class="log-line ' + l.level + '">' + text + '</span>';
+      }).join('');
       preEl.innerHTML = html || '<span class="log-line info">（无匹配行）</span>';
-      lastText = snapshot.map((l) => l.text).join('\n');
+      lastText = visible.map(l => l.text).join('\n');
       updateStatus(visible.length === snapshot.length ? `共 ${snapshot.length} 行` : `显示 ${visible.length} / ${snapshot.length} 行`);
       if (autoEl.checked) preEl.scrollTop = preEl.scrollHeight;
     };
 
     const appendPlain = (lines) => {
-      const frag = lines.map((l) => `<span class="log-line ${l.level}">${esc(l.text)}</span>`).join('\n');
-      preEl.insertAdjacentHTML('beforeend', '\n' + frag);
+      const frag = lines.map((l) => `<span class="log-line ${l.level}">${esc(l.text)}</span>`).join('');
+      if (snapshot.length === lines.length) preEl.replaceChildren();
+      preEl.insertAdjacentHTML('beforeend', frag);
+      lastText = snapshot.map(l => l.text).join('\n');
       // 截断 DOM：仅保留最近 MAX_SNAPSHOT 行，防止长跑后节点无限增长（M5）
       const spans = preEl.querySelectorAll('.log-line');
       if (spans.length > MAX_SNAPSHOT) {
@@ -1783,6 +1812,7 @@
     }
 
     btnClear.addEventListener('click', () => {
+      snapshot = [];
       preEl.innerHTML = '';
       lastText = '';
       updateStatus('已清屏');
@@ -2010,7 +2040,7 @@
 
     // 窗口拉宽到桌面尺寸时自动收起
     window.addEventListener('resize', () => {
-      if (window.innerWidth > 640) close();
+      if (window.innerWidth > 640 && window.innerHeight > 520) close();
     });
   }
 

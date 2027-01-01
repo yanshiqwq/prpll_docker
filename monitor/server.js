@@ -294,6 +294,7 @@ function parseGpuowlLog(name) {
 
   let { version = null, device = null, fft = null, proofPower = null,
     lastProgress = null, lastOk = null, currentExponent = null, byeCount = 0 } = prior || {};
+  let warningCount = prior?.warningCount || 0;
   const warnings = prior?.warnings.slice() || [];
   const progressHistory = prior?.progressHistory.slice() || [];
   const speedHistory = prior?.speedHistory.slice() || [];
@@ -417,7 +418,9 @@ function parseGpuowlLog(name) {
       !/^.*\{"/.test(line) &&
       !/"exponent":\d+/.test(line)
     ) {
+      warningCount++;
       warnings.push(line);
+      if (warnings.length > 8) warnings.shift();
     }
   }
 
@@ -453,7 +456,7 @@ function parseGpuowlLog(name) {
   if (data.tail) {
     workerCache.set(name, { ino: data.ino, size: data.size, tail: Buffer.from(data.tail),
       sessionStartAt, startCount, starts, version, device, fft, proofPower, lastProgress,
-      lastOk, currentExponent, byeCount, warnings, elapsed,
+      lastOk, currentExponent, byeCount, warningCount, warnings, elapsed,
       progressHistory: history.progress, speedHistory: history.speed });
   } else workerCache.delete(name);
   worker.elapsed = Object.fromEntries([...elapsed].filter(([, [a,b]]) => b > a)
@@ -492,7 +495,7 @@ function parseGpuowlLog(name) {
     proofPower,
     proofCount,
     warnings: warnings.slice(-8),
-    warningCount: warnings.length,
+    warningCount,
     history,
   };
 }

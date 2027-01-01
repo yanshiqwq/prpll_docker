@@ -81,25 +81,28 @@ class HistoryDB {
         updated_at INTEGER NOT NULL DEFAULT 0
       );
     `);
+    if (!this.db.prepare('PRAGMA table_info(import_cursor)').all().some(c => c.name === 'identity')) {
+      this.db.exec('ALTER TABLE import_cursor ADD COLUMN identity TEXT');
+    }
     return this;
   }
 
   /** 获取某文件的导入游标；不存在返回 null */
   getCursor(file) {
     if (!this.db) return null;
-    const row = this.db.prepare('SELECT offset, size FROM import_cursor WHERE file = ?').get(file);
+    const row = this.db.prepare('SELECT offset, size, identity FROM import_cursor WHERE file = ?').get(file);
     return row || null;
   }
 
   /** 更新（或插入）导入游标 */
-  setCursor(file, offset, size) {
+  setCursor(file, offset, size, identity) {
     if (!this.db) return;
     this.db
       .prepare(
-        `INSERT INTO import_cursor(file, offset, size, updated_at) VALUES(?, ?, ?, ?)
-         ON CONFLICT(file) DO UPDATE SET offset = excluded.offset, size = excluded.size, updated_at = excluded.updated_at`
+        `INSERT INTO import_cursor(file, offset, size, updated_at, identity) VALUES(?, ?, ?, ?, ?)
+         ON CONFLICT(file) DO UPDATE SET offset = excluded.offset, size = excluded.size, updated_at = excluded.updated_at, identity = excluded.identity`
       )
-      .run(file, offset, size, Date.now());
+      .run(file, offset, size, Date.now(), identity);
   }
 
   /** 批量写入进度点 */
@@ -130,19 +133,27 @@ class HistoryDB {
   importLog(file, worker, forceFull = false) {
     if (!this.db) return 0;
     const filePath = path.join(this.dataDir || '', file);
-    let size;
+    let fd;
     try {
-      size = fs.statSync(filePath).size;
+      fd = fs.openSync(filePath, 'r');
     } catch (e) {
-      return 0; // 文件不存在
+      if (e.code === 'ENOENT') return 0;
+      throw e;
     }
-    const cursor = this.getCursor(file);
-    let pos = !forceFull && cursor && size >= cursor.size ? cursor.offset : 0;
-    if (pos === size && cursor?.size === size) return 0;
-    const fd = fs.openSync(filePath, 'r');
-    let complete = pos;
-    let total = 0;
     try {
+      const { size, dev, ino } = fs.fstatSync(fd);
+      const cursor = this.getCursor(file);
+      // Verify continuity even if a rotated or rewritten log has the same size.
+      const identityAt = offset => {
+        const tail = Buffer.alloc(Math.min(128, offset));
+        if (tail.length && fs.readSync(fd, tail, 0, tail.length, offset - tail.length) !== tail.length) return null;
+        return [dev, ino, tail.toString('base64')].join(':');
+      };
+      let pos = !forceFull && cursor?.identity && size >= cursor.size &&
+        identityAt(cursor.offset) === cursor.identity ? cursor.offset : 0;
+      if (pos === size && cursor?.size === size && !forceFull) return 0;
+      let complete = pos;
+      let total = 0;
       const buf = Buffer.allocUnsafe(Math.min(1024 * 1024, size - pos));
       let pending = Buffer.alloc(0);
       while (pos < size) {
@@ -162,11 +173,11 @@ class HistoryDB {
         total += rows.length;
         complete = pos - pending.length;
       }
+      this.setCursor(file, complete, size, identityAt(complete));
+      return total;
     } finally {
       fs.closeSync(fd);
     }
-    this.setCursor(file, complete, size);
-    return total;
   }
 
   /** 是否已初始化（存在任意已导入的进度点） */
@@ -244,7 +255,31 @@ class HistoryDB {
       if (hit && hit.ts < last.ts) out.push(tuple(hit));
     }
     if (limit > 1) out.push(tuple(last));
-    return out;
+    if (exponent != null || limit < 4) return out;
+
+    // A short CERT may fall between two evenly spaced samples. Use indexed
+    // seeks for its endpoints, avoiding a GROUP BY over the entire history.
+    const next = this.db.prepare('SELECT exponent FROM prp_points WHERE worker=? AND exponent>? ORDER BY exponent LIMIT 1');
+    const bounds = 'SELECT ts, exponent, percent, iters_per_sec FROM prp_points ' +
+      'WHERE worker=? AND exponent=? AND ts BETWEEN ? AND ? AND ' + field + ' IS NOT NULL ORDER BY ts ';
+    const begin = this.db.prepare(bounds + 'ASC LIMIT 1');
+    const end = this.db.prepare(bounds + 'DESC LIMIT 1');
+    const key = p => p[0] + '/' + p[2];
+    const anchors = new Map([out[0], out.at(-1)].map(p => [key(p),p]));
+    let exp = 0;
+    while ((exp = next.get(worker, exp)?.exponent) != null && anchors.size < limit) {
+      const params = [worker, exp, first.ts, last.ts];
+      const a = begin.get(...params);
+      if (!a) continue;
+      const b = end.get(...params);
+      const pair = [tuple(a),tuple(b)];
+      if (anchors.size + pair.filter(p => !anchors.has(key(p))).length > limit) continue;
+      for (const p of pair) anchors.set(key(p), p);
+    }
+    const remaining = out.filter(p => !anchors.has(key(p)));
+    const budget = limit - anchors.size;
+    const extra = budget < 2 ? remaining.slice(0, budget) : this.sample(remaining, budget);
+    return [...anchors.values(), ...extra].sort((a,b) => a[0] - b[0]);
   }
 
   /** 等距采样，最多 limit 点，保留首尾 */

@@ -176,7 +176,7 @@ test('task tab polls again and renders only live workers, including worker 1',as
   const fetch=async url=>({ok:true,json:async()=>url.startsWith('/api/status')?data:
     {ok:true,files:[{file:'worktodo',lines:[{exponent:101},{exponent:103}]}],paused:[],tick:++polls}});
   const api=new Function('$','fetch','renderAll','esc','fmtNum','workTypeClass','workTypeLabel','aidHtml',
-    'let statusData,tasksData,taskRequest=0,chartRange="cur";'+
+    'let statusData,tasksData,taskRequest=0,taskViewKey="",chartRange="cur";'+
     part('async function loadStatus','function renderAll')+
     part('async function loadTasks','function taskProgressHtml')+
     part('function taskRowHtml','async function apiTask')+
@@ -191,4 +191,92 @@ test('task tab polls again and renders only live workers, including worker 1',as
   await new Promise(setImmediate);
   assert.equal(polls,2);
   assert.doesNotMatch(fields.taskFiles.innerHTML,/running-tag/);
+});
+
+for (const consumed of [false,true]) {
+  test('resume cleanup failure never resurrects a cancelled or consumed task '+consumed,async t=>{
+    await tasks.addTasks(line());
+    await tasks.pauseTask(101);
+    const rename=fs.renameSync;
+    let calls=0;
+    const mock=t.mock.method(fs,'renameSync',(...args)=>{
+      if (++calls===3) throw new Error('cleanup failed');
+      return rename(...args);
+    });
+    assert.equal((await tasks.resumeTask(101)).ok,true);
+    mock.mock.restore();
+    assert.ok(JSON.parse(fs.readFileSync(state)).pending);
+    if (consumed) {
+      fs.writeFileSync(work+'.new','');
+      fs.renameSync(work+'.new',work);
+    } else {
+      assert.equal((await tasks.cancelTask(101)).ok,true);
+    }
+    assert.deepEqual(paused(),[]);
+    assert.deepEqual(queued(),[]);
+    assert.equal((await tasks.resumeTask(101)).ok,false);
+  });
+}
+
+test('same-size log replacement and in-place rewrite both reset the cursor',t=>{
+  const db=createHistoryDB(':memory:',root);
+  t.after(()=>db.close());
+  fs.writeFileSync(gpu,progress);
+  const scan=()=>db.importLog(path.basename(gpu),0);
+  assert.equal(scan(),1);
+  fs.writeFileSync(gpu+'.new',progress.replace('02:57','02:58'));
+  fs.renameSync(gpu+'.new',gpu);
+  assert.equal(scan(),1);
+  fs.writeFileSync(gpu,progress.replace('02:57','02:59'));
+  assert.equal(scan(),1);
+  assert.equal(scan(),0);
+  assert.equal(db.stats().count,3);
+});
+
+test('two-point CERT survives full-history sampling for both metrics',t=>{
+  const db=createHistoryDB(':memory:',root);
+  t.after(()=>db.close());
+  db.insertPoints(Array.from({length:5000},(_,i)=>({worker:0,ts:i*60000,exponent:[2501,2502].includes(i)?103:101,
+    iteration:i+1,percent:i/50,usPerIter:1000,itersPerSec:1000})));
+  for(const metric of ['progress','speed']){
+    const results=db.queryPoints({limit:600},metric);
+    assert.equal(results.length,600);
+    assert.deepEqual(results.filter(p=>p[2]===103).map(p=>p[0]),[2501*60000,2502*60000]);
+    assert.equal(results[0][0],0);
+    assert.equal(results.at(-1)[0],4999*60000);
+  }
+});
+
+test('incremental parsing retains only eight warning messages, with the full count',async()=>{
+  fs.writeFileSync(gpu,progress+'20270102 02:58:00 ERROR sample\n'.repeat(12));
+  await buildStatus();
+  fs.appendFileSync(gpu,'20270102 02:59:00 WARNING latest\n');
+  const w=(await buildStatus()).prpll.workers[0];
+  assert.equal(w.warningCount,13);
+  assert.equal(w.warnings.length,8);
+  assert.match(w.warnings.at(-1), /latest/);
+});
+test('log filtering, clear and incremental append stay in sync',()=>{
+  const js=fs.readFileSync(path.join(__dirname,'public/app.js'),'utf8');
+  const events={};
+  const control=name=>({value:'',addEventListener:(type,fn)=>events[name+type]=fn});
+  class Stream { addEventListener(type,fn){ events[type]=fn; } }
+  const cfg={filterEl:control('filter'),autoEl:{...control('auto'),checked:true},
+    preEl:{replaceChildren(){this.innerHTML='';},insertAdjacentHTML(_,s){this.innerHTML+=s;},querySelectorAll(){return [];}},
+    statusEl:{},btnCopy:control('copy'),btnClear:control('clear'),buildUrl:()=>'/log/test'};
+  const setup=new Function('EventSource','window','setInterval','esc','escapeRegExp','MAX_SNAPSHOT',
+    js.slice(js.indexOf('function connectLogStream'),js.indexOf('function initLogs'))+'return connectLogStream');
+  setup(Stream,{addEventListener(){}},()=>0,String,String,2000)(cfg);
+  const send=(type,...lines)=>events[type]({data:JSON.stringify({lines:lines.map(text=>({level:'info',text}))})});
+  send('snapshot','first','second');
+  cfg.filterEl.value='FIRST';
+  events.filterinput();
+  assert.match(cfg.preEl.innerHTML,/<mark>first/);
+  assert.doesNotMatch(cfg.preEl.innerHTML,/second/);
+  events.clearclick();
+  cfg.filterEl.value='';
+  events.filterinput();
+  send('lines','new message');
+  assert.doesNotMatch(cfg.preEl.innerHTML,/first|second|无匹配/);
+  assert.match(cfg.preEl.innerHTML,/new message/);
 });

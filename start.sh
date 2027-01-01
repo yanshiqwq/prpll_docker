@@ -4,7 +4,14 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 
 # The external volume also holds running installations. Never recreate it.
 docker volume create gimps-data >/dev/null
-docker compose build
+# Reuse existing images on repeat starts, including offline machines.
+images=$(docker compose config --images)
+while IFS= read -r image; do
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+        docker compose build
+        break
+    fi
+done <<< "$images"
 if docker compose run --rm --no-deps --entrypoint sh autoprimenet -c 'test -s /opt/autoprimenet/data/prime.ini || exit 42'; then
     docker compose up -d --no-build
     docker compose logs -f

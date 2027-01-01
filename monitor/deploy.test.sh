@@ -25,6 +25,7 @@ if grep -q -- '--setup' "$LOG"; then exit 1; fi
 if PROBE=125 bash start.sh; then exit 1; fi
 if grep -qE 'compose up|--setup' "$LOG"; then exit 1; fi
 grep -q 'gimps-data:/opt/autoprimenet/data' docker-compose.yml
+grep -qx '          push: true' .github/workflows/cd.yml
 grep -q 'master' .github/workflows/cd.yml
 grep -q 'pull_request:' .github/workflows/cd.yml
 grep -q 'needs: test' .github/workflows/cd.yml

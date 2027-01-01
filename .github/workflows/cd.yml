@@ -87,8 +87,7 @@ jobs:
         with:
           context: ${{ matrix.context }}
           platforms: ${{ matrix.platforms || 'linux/amd64' }}
-          pull_request:
-  push: true
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

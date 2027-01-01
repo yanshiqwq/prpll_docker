@@ -433,7 +433,7 @@ test('both chart hovers share a timestamp across widths, refresh, task changes a
   let clears = 0, clips = 0;
   const ctx = new Proxy({clearRect(){clears++;},clip(){clips++;},measureText:()=>({width:10}),createLinearGradient:()=>({addColorStop(){}})},
     {get:(obj,key)=>obj[key]??(()=>{})});
-  const canvas = width => ({clientWidth:width,style:{},getContext:()=>ctx,
+  const canvas = width => ({clientWidth:width,style:{},after(line){this.guide=line;},getContext:()=>ctx,
     getBoundingClientRect:()=>({left:0,top:0,bottom:220,height:220,width})});
   const a=canvas(260), b=canvas(460), tip=()=>({style:{},offsetWidth:100,offsetHeight:40});
   const p=tip(), s=tip();
@@ -441,13 +441,18 @@ test('both chart hovers share a timestamp across widths, refresh, task changes a
     'use strict';
     const window={}, timeline={generation:0}, chartRange='all', chartRangeMs=()=>Infinity,
       syncTimeline=()=>{}, chartEmptyNote=()=>'', getComputedStyle=()=>({getPropertyValue:()=>''}),
-      document={}, fmtDateTime=String, fmtNumCompact=String, fmtClock=String, esc=String;
+      document={createElement:()=>({style:{},setAttribute(){},append(dot){this.dot=dot;}})}, fmtDateTime=String, fmtNumCompact=String, fmtClock=String, esc=String;
     ${js.slice(js.indexOf('function clipChartPoints'),js.indexOf('async function loadMersenne'))}
-    return drawCharts;`)(id=>({'#progressChart':a,'#speedChart':b,'#progressTip':p,'#speedTip':s})[id]);
+    return Object.assign(drawCharts,{timeline});`)(id=>({'#progressChart':a,'#speedChart':b,'#progressTip':p,'#speedTip':s})[id]);
   const history={progress:[[0,0,101],[50,20,101],[100,40,101]],speed:[[0,300,101],[100,400,101]]};
   const data={workers:[{worker:0,history}]};
   draw(data);
   a.onmousemove({clientX:148,clientY:80});
+  assert.equal(clears,2,'moving the cursor must not repaint the plot');
+  assert.equal(a.guide.hidden,false);
+  assert.equal(b.guide.hidden,false);
+  assert.equal(a.guide.style.transform,'translateX(148px)');
+  assert.equal(b.guide.style.transform,'translateX(248px)');
   assert.match(p.innerHTML,/tip-title">50<.*20.00%/);
   assert.match(s.innerHTML,/tip-title">50<.*≈350/);
   clears = 0;
@@ -460,7 +465,8 @@ test('both chart hovers share a timestamp across widths, refresh, task changes a
   draw(data);
   assert.match(s.innerHTML,/无采样/);
   assert.doesNotMatch(s.innerHTML,/350/);
-  assert.equal(clips,1);
+  assert.equal(clips,0); // the entire speed window is empty
+  assert.equal(b.guide.dot.hidden,true);
   b.onmousemove({clientX:148,clientY:60});
   assert.match(s.innerHTML,/tip-title">25<.*无采样/);
   assert.match(p.innerHTML,/tip-title">25<.*≈10.00%/);
@@ -469,12 +475,45 @@ test('both chart hovers share a timestamp across widths, refresh, task changes a
   b.onmouseleave();
   assert.equal(p.style.display,'none');
   assert.equal(s.style.display,'none');
+  assert.equal(a.guide.hidden,true);
+  assert.equal(b.guide.hidden,true);
+  const previous = clears;
+  const guide = b.guide;
+  for(let i=0;i<100;i++) b.onmousemove({clientX:80+i,clientY:70});
+  b.onmouseleave();
+  assert.equal(clears,previous);
+  assert.equal(guide,b.guide);
+  history.gaps=[[0,40]];
+  draw(data);
+  assert.equal(clips,1);
   history.gaps=[];
   history.speed.forEach(pt=>pt[2]=103);
   draw(data);
   a.onmousemove({clientX:148,clientY:80});
   assert.equal(s.style.display,'none');
+  history.gaps=[[0,100]];
+  history.progress=[[0,80,101],[100,10,103]];
+  history.speed=[[0,300,101],[100,400,103]];
+  for (const view of [null,[20,80],[0,100]]) {
+    draw.timeline.view=view;
+    draw(data);
+    for (const source of [a,b]) {
+      source.onmousemove({clientX:source===a?148:248,clientY:60});
+      for (const tip of [p,s]) {
+        assert.equal(tip.style.display,'block');
+        assert.match(tip.innerHTML,/tip-title">50<.*无采样/);
+        assert.doesNotMatch(tip.innerHTML,/M101|M103|≈/);
+      }
+      assert.ok(a.guide.dot.hidden && b.guide.dot.hidden);
+    }
+  }
+  draw.timeline.view=[0,80];
+  draw(data);
+  a.onmousemove({clientX:148,clientY:80});
+  assert.match(s.innerHTML,/tip-title">40<.*无采样/);
+  assert.equal(s.style.display,'block');
   draw({workers:[]});
+  assert.ok(a.guide.hidden && b.guide.hidden);
   assert.equal(p.style.display,'none');
   assert.equal(a.onmousemove,null);
 });
@@ -526,4 +565,23 @@ test('wheel, scrollbar and drag keep overlapping samples through successive debo
   assert.equal(timeline.detail,null);
   set(null);
   assert.equal(timeline.preview,null);
+});
+
+test('overview and single-task samples keep real outage edges ahead of ordinary points', t => {
+  const db=createHistoryDB(':memory:',root);
+  t.after(()=>db.close());
+  const rows=Array.from({length:200},(_,i)=>({worker:2,ts:i*60000+(i>=94?3600000:0),
+    exponent:101,iteration:i+1,percent:i/2,usPerIter:1000,itersPerSec:300+i}));
+  db.insertPoints(rows);
+  for (const exponent of [null,101]) {
+    for (const metric of ['progress','speed']) {
+      const opts={worker:2,exponent,limit:12,excludeCert:true};
+      const points=db.queryPoints(opts,metric);
+      assert.ok(points.length<=12);
+      for(const i of [93,94]) assert.deepEqual(points.find(p=>p[0]===rows[i].ts),
+        [rows[i].ts,metric==='speed'?300+i:i/2,101]);
+      const visible=db.queryPoints({...opts,sinceMs:rows[94].ts+1},metric);
+      assert.ok(visible.every(p=>p[0]>rows[94].ts));
+    }
+  }
 });

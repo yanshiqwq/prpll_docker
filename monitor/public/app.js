@@ -796,6 +796,22 @@
     if (end !== b) setWindow([end - span, end], false);
   }
 
+  // A lightweight overlay moves independently of the canvas bitmap.
+  const guides = new WeakMap();
+  function chartGuide(canvas) {
+    if (!guides.has(canvas)) {
+      const line = document.createElement('div');
+      const dot = document.createElement('span');
+      line.className = 'chart-guide';
+      line.setAttribute('aria-hidden', 'true');
+      line.hidden = true;
+      line.append(dot);
+      canvas.after(line);
+      guides.set(canvas, { line, dot });
+    }
+    return guides.get(canvas);
+  }
+
   const hoverCharts = new Map();
   let hoverPointer = null;
 
@@ -814,6 +830,7 @@
       for (const id of ['progress', 'speed']) {
         const canvas = $('#' + id + 'Chart');
         canvas.onmousemove = canvas.onmouseleave = null;
+        chartGuide(canvas).line.hidden = true;
         $('#' + id + 'Tip').style.display = 'none';
       }
       drawEmptyChart($('#progressChart'), '暂无数据');
@@ -961,7 +978,12 @@
     canvas.onmousemove = canvas.onmouseleave = null;
     canvas.style.cursor = timeline.dragging === canvas ? 'grabbing' : timeline.view ? 'grab' : 'default';
     if (tipEl && !hoverPointer) tipEl.style.display = 'none';
-    if (!points || points.length < 2) {
+    const { line, dot } = chartGuide(canvas);
+    line.hidden = true;
+    const windowRange = timeline.view || timeline.bounds;
+    const gapOnly = windowRange && opts.gaps.some(([a,b]) => a <= windowRange[0] && b >= windowRange[1]);
+    const touchesGap = windowRange && opts.gaps.some(([a,b]) => a < windowRange[1] && b > windowRange[0]);
+    if (points.length < 2 && !touchesGap) {
       drawEmptyChart(canvas, timeline.view ? '该时段数据不足，请缩小或左右平移' : opts.emptyText || '暂无数据');
       if (tipEl) tipEl.style.display = 'none';
       return;
@@ -987,12 +1009,14 @@
       }
     }
 
-    const [t0, t1] = timeline.view || timeline.bounds || [points[0][0], points.at(-1)[0]];
+    line.style.top = padT + 'px';
+    line.style.height = ih + 'px';
+    const [t0, t1] = windowRange || [points[0][0], points.at(-1)[0]];
     const gaps = opts.gaps.filter(([a,b]) => a < t1 && b > t0);
     const inGap = time => gaps.some(([a,b]) => a < time && time < b);
     const vals = points.map((p) => p[1]);
-    const dataMin = Math.min(...vals);
-    const dataMax = Math.max(...vals);
+    const dataMin = vals.length ? Math.min(...vals) : 0;
+    const dataMax = vals.length ? Math.max(...vals) : 1;
     let yMin, yMax;
     if (opts.yAuto) {
       const pad = Math.max(1, (dataMax - dataMin) * 0.1);
@@ -1027,7 +1051,7 @@
       }
     }
 
-    function render(hit) {
+    function render() {
       ctx.clearRect(0, 0, w, h);
 
       // 网格与坐标轴
@@ -1124,34 +1148,7 @@
         ctx.fill();
       });
 
-      if (opts.speed && gaps.length) {
-        ctx.restore();
-        if (gaps.some(([a,b]) => a <= t0 && b >= t1)) {
-          ctx.textAlign = 'center';
-          ctx.fillStyle = textColor;
-          ctx.fillText('该时段无速度采样', padL + iw / 2, padT + ih / 2);
-        }
-      }
-      if (hit) {
-        const nx = x(hit.time);
-        ctx.strokeStyle = cssVar('--mdui-color-on-surface');
-        ctx.setLineDash([3, 3]);
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(nx, padT);
-        ctx.lineTo(nx, h - padB);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        if (!hit.missing) {
-          ctx.fillStyle = hit.seg.color;
-          ctx.beginPath();
-          ctx.arc(nx, y(hit.value), 4.5, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.strokeStyle = '#fff';
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
-        }
-      }
+      if (opts.speed && gaps.length) ctx.restore();
 
       // 图例（左上角）：每段颜色 + M 指数
       ctx.textAlign = 'left';
@@ -1194,42 +1191,58 @@
       return lo;
     }
 
-    // On refresh a retained pointer will render both charts after setup.
-    if (!hoverPointer) render(null);
+    if (points.length < 2 || (gapOnly && opts.speed)) {
+      drawEmptyChart(canvas, opts.speed ? '该时段无速度采样' : '该时段无采样');
+    } else render();
 
     if (!tipEl) return;
 
     // Snap once on the source chart. Only interpolate inside the matching task.
     function sample(time, source = null) {
-      const seg = segments.find(s => (!source || s.exponent === source.seg.exponent) &&
-        s.pts.length && time >= s.pts[0][0] && time <= s.pts.at(-1)[0]);
-      if (!seg) return null;
       const gap = inGap(time);
-      if (opts.speed && gap) return { seg, time, missing: true };
+      const seg = segments.find(s => (!source?.seg || s.exponent === source.seg.exponent) &&
+        time >= s.pts[0][0] && time <= s.pts.at(-1)[0]);
+      // Between different tasks there is no exponent to attach to the cursor.
+      if (gap && (opts.speed || !seg)) return { seg, time, missing: true };
+      if (!seg) return null;
       const pts = seg.pts;
       const i = nearestIdx(pts, time);
       const [ts, value] = pts[i];
+      // If the sample budget omitted an edge, never snap across the outage.
+      if (!gap && gaps.some(([a,b]) => (time <= a && ts >= b) || (time >= b && ts <= a))) {
+        return { time, missing: true };
+      }
       if (ts === time || (!source && !gap && !pts[i][3])) return { seg, time: ts, value, estimated: pts[i][3] };
       const [otherT, otherV] = pts[ts < time ? i + 1 : i - 1];
       return { seg, time, value: value + (otherV - value) * (time - ts) / (otherT - ts), estimated: true };
     }
 
+    let lastHtml;
     hoverCharts.set(canvas, (source, fraction) => {
       const hit = source && (segments.includes(source.seg) ? source : sample(source.time, source));
-      render(hit);
+      line.hidden = !hit;
       if (!hit) {
         tipEl.style.display = 'none';
         return;
       }
       const { seg, time, value, estimated } = hit;
-      const name = seg.exponent != null ? `M${fmtNumCompact(seg.exponent)}` : (opts.label || '');
-      const text = hit.missing ? '无采样' : opts.valueFmt ? opts.valueFmt(value) : value.toFixed(2);
-      tipEl.innerHTML =
-        `<div class="tip-title">${esc(fmtDateTime(time))}</div>` +
-        `<div class="tip-row"><span class="tip-dot" style="background:${seg.color}"></span>` +
-        `<span>${esc(name)}</span><span style="margin-left:auto;font-weight:600">${estimated ? '≈' : ''}${esc(text)}</span></div>`;
-      tipEl.style.display = 'block';
       const mx = x(time);
+      line.style.transform = `translateX(${mx}px)`;
+      dot.hidden = !!hit.missing;
+      if (!hit.missing) {
+        dot.style.background = seg.color;
+        dot.style.transform = `translateY(${y(value) - padT}px)`;
+      }
+      const name = seg?.exponent != null ? `M${fmtNumCompact(seg.exponent)}` : '';
+      const text = hit.missing ? '无采样' : opts.valueFmt ? opts.valueFmt(value) : value.toFixed(2);
+      const label = name ? `<span class="tip-dot" style="background:${seg.color}"></span><span>${esc(name)}</span>` : '';
+      const html = `<div class="tip-title">${esc(fmtDateTime(time))}</div>` +
+        `<div class="tip-row">${label}<span style="margin-left:auto;font-weight:600">${estimated ? '≈' : ''}${esc(text)}</span></div>`;
+      if (html !== lastHtml) {
+        tipEl.innerHTML = html;
+        lastHtml = html;
+      }
+      tipEl.style.display = 'block';
       const left = mx + 14 + tipEl.offsetWidth > w - 4 ? mx - tipEl.offsetWidth - 14 : mx + 14;
       tipEl.style.left = Math.max(4, left) + 'px';
       tipEl.style.top = Math.max(4, Math.min(fraction * h + 12, h - tipEl.offsetHeight - 4)) + 'px';

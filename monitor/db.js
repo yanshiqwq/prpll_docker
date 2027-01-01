@@ -117,24 +117,34 @@ class HistoryDB {
 
   // Build once from raw samples. A downsampled overview cannot distinguish
   // an idle GPU from a long interval between two display points.
-  chartMetadata(worker) {
+  chartIndex(worker) {
     let index = this.chartIndexes.get(worker);
     if (!index) {
-      index = { last: -1, speedAt: null, order: [], gaps: [] };
+      index = { last: -1, lastSpeed: null, order: [], gaps: [], edges: [] };
       this.chartIndexes.set(worker, index);
     }
     const rows = this.db.prepare(
-      'SELECT ts, exponent, iters_per_sec FROM prp_points WHERE worker=? AND ts>? AND is_cert=0 ORDER BY ts, id'
+      'SELECT ts, exponent, iters_per_sec, percent FROM prp_points WHERE worker=? AND ts>? AND is_cert=0 ORDER BY ts, id'
     );
     rows.setReturnArrays(true);
-    for (const [ts, exp, speed] of rows.iterate(worker, index.last)) {
+    for (const row of rows.iterate(worker, index.last)) {
+      const [ts, exp, speed] = row;
       if (exp !== index.order.at(-1)) index.order.push(exp);
       if (speed != null) {
-        if (index.speedAt != null && ts - index.speedAt > 30 * 60000) index.gaps.push([index.speedAt, ts]);
-        index.speedAt = ts;
+        const previous = index.lastSpeed;
+        if (previous && ts - previous[0] > 30 * 60000) {
+          index.gaps.push([previous[0], ts]);
+          index.edges.push(previous, row);
+        }
+        index.lastSpeed = row;
       }
       index.last = ts;
     }
+    return index;
+  }
+
+  chartMetadata(worker) {
+    const index = this.chartIndex(worker);
     return { order: index.order.slice(), gaps: index.gaps.slice() };
   }
 
@@ -304,7 +314,7 @@ class HistoryDB {
       if (hit && hit.ts < last.ts) out.push(tuple(hit));
     }
     if (limit > 1) out.push(tuple(last));
-    if (exponent != null || limit < 4) return out;
+    if (limit < 4 || (exponent != null && !opts.excludeCert)) return out;
 
     // A short CERT may fall between two evenly spaced samples. Use indexed
     // seeks for its endpoints, avoiding a GROUP BY over the entire history.
@@ -316,7 +326,7 @@ class HistoryDB {
     const key = p => p[0] + '/' + p[2];
     const anchors = new Map([out[0], out.at(-1)].map(p => [key(p),p]));
     let exp = 0;
-    while ((exp = next.get(worker, exp)?.exponent) != null && anchors.size < limit) {
+    while (exponent == null && (exp = next.get(worker, exp)?.exponent) != null && anchors.size < limit) {
       const params = [worker, exp, first.ts, last.ts];
       const a = begin.get(...params);
       if (!a) continue;
@@ -324,6 +334,16 @@ class HistoryDB {
       const pair = [tuple(a),tuple(b)];
       if (anchors.size + pair.filter(p => !anchors.has(key(p))).length > limit) continue;
       for (const p of pair) anchors.set(key(p), p);
+    }
+    // Keep exact measurements bracketing outages in both series, including
+    // single-exponent detail queries. Task endpoints have first priority.
+    if (opts.excludeCert) {
+      for (const [ts, exp, speed, percent] of this.chartIndex(worker).edges) {
+        if (anchors.size >= limit || ts > last.ts) break;
+        if (ts < first.ts || (exponent != null && exp !== exponent)) continue;
+        const value = metric === 'speed' ? speed : percent;
+        if (value != null) anchors.set(key([ts, value, exp]), [ts, value, exp]);
+      }
     }
     const remaining = out.filter(p => !anchors.has(key(p)));
     const budget = limit - anchors.size;

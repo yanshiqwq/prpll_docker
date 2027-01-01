@@ -215,10 +215,11 @@ class HistoryDB {
       sql += ` AND exponent = ?`;
       args.push(exponent);
     }
-    if (sinceMs != null) {
-      sql += ` AND ts >= ?`;
-      args.push(sinceMs);
-    }
+    // Keep one indexed lower bound. With two ts >= constraints SQLite
+    // can restart every sample at the start of the whole time window.
+    const lower = args.length;
+    sql += ' AND ts >= ?';
+    args.push(sinceMs ?? Number.MIN_SAFE_INTEGER);
     if (untilMs != null) {
       sql += ` AND ts <= ?`;
       args.push(untilMs);
@@ -233,12 +234,13 @@ class HistoryDB {
     // a JS array containing the full history just to draw a 600-point chart.
     const first = points[0];
     const last = this.db.prepare(sql + ' ORDER BY ts DESC LIMIT 1').get(...args);
-    const seek = this.db.prepare(sql + ' AND ts >= ? ORDER BY ts ASC LIMIT 1');
+    const seek = this.db.prepare(sql + ' ORDER BY ts ASC LIMIT 1');
     const out = [tuple(first)];
     for (let i = 1; i < limit - 1; i++) {
       const ts = first.ts + Math.round(i * (last.ts - first.ts) / (limit - 1));
       if (ts <= out.at(-1)[0]) continue;
-      const hit = seek.get(...args, ts);
+      args[lower] = ts;
+      const hit = seek.get(...args);
       if (hit && hit.ts < last.ts) out.push(tuple(hit));
     }
     if (limit > 1) out.push(tuple(last));

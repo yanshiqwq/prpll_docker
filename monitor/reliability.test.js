@@ -101,6 +101,9 @@ test('chart includes both endpoints and applies worker, exponent and time filter
     iteration:i+1,percent:i/100,usPerIter:1000,itersPerSec:1000})));
   const all=db.queryPoints({limit:600},'progress');
   assert.deepEqual([all[0][0],all.at(-1)[0],all.length],[1,10000,600]);
+  const window=db.queryPoints({sinceMs:2500,limit:100},'progress');
+  assert.deepEqual([window[0][0],window.at(-1)[0],window.length],[2500,10000,100]);
+  assert.ok(window.every((p,i)=>!i || p[0]>window[i-1][0]));
   const early=db.queryPoints({exponent:101,sinceMs:25,untilMs:8500,limit:50},'speed');
   assert.deepEqual([early[0][0],early.at(-1)[0],early.length],[25,8500,50]);
   assert.equal(db.queryPoints({worker:2},'speed').length,0);

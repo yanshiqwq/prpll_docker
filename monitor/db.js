@@ -53,6 +53,7 @@ class HistoryDB {
       fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     } catch (e) { /* 已存在 */ }
     this.db = new DatabaseSync(this.dbPath);
+    this.chartIndexes = new Map();
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -114,6 +115,29 @@ class HistoryDB {
       .run(file, offset, size, Date.now(), identity);
   }
 
+  // Build once from raw samples. A downsampled overview cannot distinguish
+  // an idle GPU from a long interval between two display points.
+  chartMetadata(worker) {
+    let index = this.chartIndexes.get(worker);
+    if (!index) {
+      index = { last: -1, speedAt: null, order: [], gaps: [] };
+      this.chartIndexes.set(worker, index);
+    }
+    const rows = this.db.prepare(
+      'SELECT ts, exponent, iters_per_sec FROM prp_points WHERE worker=? AND ts>? AND is_cert=0 ORDER BY ts, id'
+    );
+    rows.setReturnArrays(true);
+    for (const [ts, exp, speed] of rows.iterate(worker, index.last)) {
+      if (exp !== index.order.at(-1)) index.order.push(exp);
+      if (speed != null) {
+        if (index.speedAt != null && ts - index.speedAt > 30 * 60000) index.gaps.push([index.speedAt, ts]);
+        index.speedAt = ts;
+      }
+      index.last = ts;
+    }
+    return { order: index.order.slice(), gaps: index.gaps.slice() };
+  }
+
   /** 批量写入进度点 */
   insertPoints(rows) {
     if (!this.db || !rows.length) return;
@@ -124,7 +148,9 @@ class HistoryDB {
     this.db.exec('BEGIN');
     try {
       for (const r of rows) {
-        stmt.run(r.ts, r.worker, r.exponent, r.iteration, r.percent, r.usPerIter, r.itersPerSec, r.isCert ? 1 : 0);
+        const result = stmt.run(r.ts, r.worker, r.exponent, r.iteration, r.percent, r.usPerIter, r.itersPerSec, r.isCert ? 1 : 0);
+        // Backfills may close a historical gap or change the task order.
+        if (result.changes && r.ts <= this.chartIndexes.get(r.worker)?.last) this.chartIndexes.delete(r.worker);
       }
       this.db.exec('COMMIT');
     } catch (e) {

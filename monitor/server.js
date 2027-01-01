@@ -508,7 +508,7 @@ function chartHistory(w, range) {
   const key = w.worker + '/' + range;
   const saved = chartCache.get(key);
   if (saved?.worker === w && (!hours || Date.now() - saved.time < 15000)) return saved.data;
-  const data = {};
+  const data = historyDb.chartMetadata(w.worker);
   for (const metric of ['progress', 'speed']) {
     const rows = historyDb.queryPoints(opts, metric);
     data[metric] = rows.length ? rows : w.history[metric].filter(p =>
@@ -1515,7 +1515,12 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: '无效的图表区间' });
         return;
       }
-      const opts = { worker, exponent, sinceMs: from, untilMs: to, limit: 900, excludeCert: true, neighbors: params.get('neighbors') === '1' };
+      // Retain the same point density when the UI requests a quarter-window
+      // on each side for immediate panning previews.
+      const pad = params.get('buffer') === '1' ? Math.floor((to - from) / 4) : 0;
+      const opts = { worker, exponent, sinceMs: Math.max(0, from - pad),
+        untilMs: Math.min(Number.MAX_SAFE_INTEGER, to + pad), limit: pad ? 1350 : 900,
+        excludeCert: true, neighbors: params.get('neighbors') === '1' };
       sendJson(res, 200, {
         progress: historyDb.queryPoints(opts, 'progress'),
         speed: historyDb.queryPoints(opts, 'speed'),

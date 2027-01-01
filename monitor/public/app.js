@@ -594,7 +594,7 @@
       const [lo, hi] = drag.bounds;
       const offset = Math.round((drag.x - drag.current) * drag.span / drag.width);
       const start = Math.max(lo, Math.min(hi - drag.span, drag.start + offset));
-      if (start !== timeline.view[0]) setWindow([start, start + drag.span], true);
+      if (start !== timeline.view[0]) setWindow([start, start + drag.span]);
     }
     function finish(e) {
       if (!drag || (e.pointerId != null && drag.id !== e.pointerId)) return;
@@ -609,6 +609,10 @@
       timeline.dragging = false;
       if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
       canvas.style.cursor = timeline.view ? 'grab' : 'default';
+      if (timeline.pendingBounds) {
+        timeline.pendingBounds = false;
+        if (statusData) drawCharts(statusData.prpll);
+      }
     }
     canvas.addEventListener('pointerdown', e => {
       if (e.pointerType !== 'mouse' || e.button !== 0 || !timeline.view || timeline.dragging) return;
@@ -633,17 +637,17 @@
     window.addEventListener('blur', finish);
   }
 
-  function setWindow(view, panning = false) {
+  function setWindow(view, redraw = true) {
     const id = ++timeline.generation;
     clearTimeout(timeline.timer);
     timeline.request?.abort();
-    timeline.preview = panning ? timeline.detail || timeline.preview : null;
+    timeline.preview = view ? timeline.detail || timeline.preview : null;
     timeline.view = view;
     timeline.detail = null;
     timeline.failed = false;
-    if (statusData) drawCharts(statusData.prpll);
-    if (!view) return;
-    const params = new URLSearchParams({ from: view[0], to: view[1], worker: timeline.worker, neighbors: 1 });
+    if (redraw && statusData) drawCharts(statusData.prpll);
+    if (!view || id !== timeline.generation) return;
+    const params = new URLSearchParams({ from: view[0], to: view[1], worker: timeline.worker, neighbors: 1, buffer: 1 });
     if (chartRange === 'cur' && timeline.exponent) params.set('exponent', timeline.exponent);
     timeline.timer = setTimeout(async () => {
       if (id !== timeline.generation) return;
@@ -657,7 +661,7 @@
         if (id === timeline.generation) timeline.failed = true;
       }
       if (id === timeline.generation && statusData) {
-        timeline.preview = null;
+        if (timeline.detail) timeline.preview = null;
         drawCharts(statusData.prpll);
       }
     }, 100);
@@ -754,21 +758,42 @@
   // never look like measured values or contribute to the sample average.
   function clipChartPoints(points, [start, end]) {
     const out = [];
-    let prev;
-    for (const p of points) {
-      if (prev && prev[2] === p[2]) {
-        for (const t of [start, end]) {
-          if (prev[0] < t && t < p[0]) {
-            const ratio = (t - prev[0]) / (p[0] - prev[0]);
-            out.push([t, prev[1] + (p[1] - prev[1]) * ratio, p[2], true]);
-          }
-        }
-      }
-      if (p[0] > end) break;
-      if (p[0] >= start) out.push(p);
-      prev = p;
+    let lo = 0, hi = points.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (points[mid][0] < start) lo = mid + 1;
+      else hi = mid;
     }
+    function edge(i, t) {
+      const a = points[i - 1], b = points[i];
+      if (!a || !b || a[2] !== b[2] || a[0] >= t || b[0] <= t) return;
+      const ratio = (t - a[0]) / (b[0] - a[0]);
+      out.push([t, a[1] + (b[1] - a[1]) * ratio, a[2], true]);
+    }
+    edge(lo, start);
+    while (lo < points.length && points[lo][0] <= end) out.push(points[lo++]);
+    edge(lo, end);
     return out;
+  }
+
+  function refreshBounds(points) {
+    if (timeline.dragging) {
+      if (points.at(-1)?.[0] !== timeline.bounds?.[1] || points[0]?.[0] !== timeline.bounds?.[0]) {
+        timeline.pendingBounds = true;
+      }
+      return;
+    }
+    const old = timeline.bounds;
+    const lo = points[0]?.[0], hi = points.at(-1)?.[0];
+    timeline.bounds = hi > lo ? [lo, hi] : null;
+    if (!timeline.view || !old || (old[0] === lo && old[1] === hi)) return;
+    const [a, b] = timeline.view;
+    const span = b - a;
+    if (!timeline.bounds || hi - lo <= span) return setWindow(null, false);
+    // Stay pinned to live data only at the right edge. Historical views
+    // keep their absolute timestamps until the rolling range overtakes them.
+    const end = b === old[1] ? hi : Math.min(hi, Math.max(lo + span, b));
+    if (end !== b) setWindow([end - span, end], false);
   }
 
   const hoverCharts = new Map();
@@ -814,15 +839,14 @@
     }
     timeline.worker = worker.worker;
     timeline.exponent = worker.exponent;
-    if (!timeline.view) {
-      timeline.bounds = progInRange.length > 1 && progInRange.at(-1)[0] > progInRange[0][0]
-        ? [progInRange[0][0], progInRange.at(-1)[0]] : null;
-    } else {
+    refreshBounds(progInRange);
+    if (timeline.view) {
       const visible = (metric, base) => {
         if (timeline.detail) return clipChartPoints(timeline.detail[metric], timeline.view);
         const preview = timeline.preview?.[metric];
         if (!preview?.length) return clipChartPoints(base, timeline.view);
         const a = preview[0][0], b = preview.at(-1)[0];
+        if (a <= timeline.view[0] && b >= timeline.view[1]) return clipChartPoints(preview, timeline.view);
         return clipChartPoints([...base.filter(p => p[0] < a), ...preview,
           ...base.filter(p => p[0] > b)], timeline.view);
       };
@@ -830,7 +854,14 @@
       speedInRange = visible('speed', speedInRange);
     }
     syncTimeline();
+    const order = worker.history?.order || progress;
+    if (timeline.order !== order) {
+      timeline.order = order;
+      timeline.colors = chartPalette(worker.history?.order || progress.map(p => p[2]));
+    }
+    const gaps = worker.history?.gaps || [];
     drawLineChart($('#progressChart'), $('#progressTip'), progInRange, {
+      gaps,
       yAuto: true, // 纵轴按数据范围自动缩放（限制在 0~100）
       yMin: 0,
       yMax: 100,
@@ -841,6 +872,7 @@
     });
 
     drawLineChart($('#speedChart'), $('#speedTip'), speedInRange, {
+      gaps, speed: true,
       yAuto: true, // 纵轴按数据范围自动缩放
       yFmt: (v) => fmtNumCompact(v) + '/s',
       valueFmt: (v) => fmtNumCompact(v) + ' 迭代/秒',
@@ -854,17 +886,26 @@
       const { canvas, clientX, clientY } = hoverPointer;
       hoverPointer = null;
       const rect = canvas.getBoundingClientRect();
-      if (clientY >= rect.top && clientY <= rect.bottom) canvas.onmousemove?.({ clientX, clientY });
+      if (canvas.onmousemove && clientY >= rect.top && clientY <= rect.bottom) {
+        canvas.onmousemove({ clientX, clientY });
+      } else clearHover();
     }
+  }
+
+  function sizeChart(canvas, ctx) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || canvas.parentElement.clientWidth || 400;
+    const h = 220;
+    const width = Math.round(w * dpr), height = Math.round(h * dpr);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { w, h };
   }
 
   function drawEmptyChart(canvas, text) {
     const ctx = canvas.getContext('2d');
-    const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth || canvas.parentElement.clientWidth;
-    canvas.width = w * dpr;
-    canvas.height = 220 * dpr;
-    ctx.scale(dpr, dpr);
+    const { w } = sizeChart(canvas, ctx);
     ctx.clearRect(0, 0, w, 220);
     ctx.fillStyle = cssVar('--mdui-color-on-surface-variant');
     ctx.font = '14px sans-serif';
@@ -887,6 +928,28 @@
     return CHART_COLORS[Math.floor(fraction * CHART_COLORS.length)];
   }
 
+  // Resolve collisions against the worker's full PRP order, never the viewport.
+  function chartPalette(order) {
+    const neighbors = new Map();
+    let prev;
+    for (const exp of order) {
+      if (!neighbors.has(exp)) neighbors.set(exp, new Set());
+      if (prev != null && prev !== exp) {
+        neighbors.get(prev).add(exp);
+        neighbors.get(exp).add(prev);
+      }
+      prev = exp;
+    }
+    const colors = new Map();
+    for (const [exp, adjacent] of neighbors) {
+      const used = new Set([...adjacent].map(e => colors.get(e)));
+      const preferred = chartColor(exp);
+      colors.set(exp, !used.has(preferred) ? preferred :
+        CHART_COLORS.find(c => !used.has(c)) || preferred);
+    }
+    return colors;
+  }
+
   /**
    * 绘制折线图，支持按任务（指数）分段、不同颜色、悬停提示。
    * @param {HTMLCanvasElement} canvas
@@ -897,21 +960,14 @@
     const ctx = canvas.getContext('2d');
     canvas.onmousemove = canvas.onmouseleave = null;
     canvas.style.cursor = timeline.dragging === canvas ? 'grabbing' : timeline.view ? 'grab' : 'default';
-    if (tipEl) tipEl.style.display = 'none';
-    const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth || canvas.parentElement.clientWidth || 400;
-    const h = 220;
-    canvas.width = w * dpr;
-    canvas.height = h * dpr;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
+    if (tipEl && !hoverPointer) tipEl.style.display = 'none';
     if (!points || points.length < 2) {
-      ctx.clearRect(0, 0, w, h);
       drawEmptyChart(canvas, timeline.view ? '该时段数据不足，请缩小或左右平移' : opts.emptyText || '暂无数据');
       if (tipEl) tipEl.style.display = 'none';
       return;
     }
 
+    const { w, h } = sizeChart(canvas, ctx);
     const padL = 48;
     const padR = 12;
     const padT = 18;
@@ -927,11 +983,13 @@
       if (last && last.exponent === exp) {
         last.pts.push(p);
       } else {
-        segments.push({ exponent: exp, color: chartColor(exp), pts: [p] });
+        segments.push({ exponent: exp, color: timeline.colors.get(exp) || chartColor(exp), pts: [p] });
       }
     }
 
     const [t0, t1] = timeline.view || timeline.bounds || [points[0][0], points.at(-1)[0]];
+    const gaps = opts.gaps.filter(([a,b]) => a < t1 && b > t0);
+    const inGap = time => gaps.some(([a,b]) => a < time && time < b);
     const vals = points.map((p) => p[1]);
     const dataMin = Math.min(...vals);
     const dataMax = Math.max(...vals);
@@ -1003,6 +1061,20 @@
         ctx.fillText(tick, xx, h - 8);
       }
 
+      // Leave real outages blank on the speed chart, including its fills
+      // and average lines. Preserve the axes, crosshair and progress line.
+      if (opts.speed && gaps.length) {
+        ctx.save();
+        ctx.beginPath();
+        let left = padL;
+        for (const [a,b] of gaps) {
+          if (x(a) > left) ctx.rect(left, 0, x(a) - left, h);
+          left = x(b);
+        }
+        if (left < w - padR) ctx.rect(left, 0, w - padR - left, h);
+        ctx.clip();
+      }
+
       // 平均线：每个任务一条，统一用 tertiary 颜色（对比度更高），只在该任务时间范围内绘制
       const avgColor = cssVar('--mdui-color-tertiary');
       for (const seg of segments) {
@@ -1052,6 +1124,14 @@
         ctx.fill();
       });
 
+      if (opts.speed && gaps.length) {
+        ctx.restore();
+        if (gaps.some(([a,b]) => a <= t0 && b >= t1)) {
+          ctx.textAlign = 'center';
+          ctx.fillStyle = textColor;
+          ctx.fillText('该时段无速度采样', padL + iw / 2, padT + ih / 2);
+        }
+      }
       if (hit) {
         const nx = x(hit.time);
         ctx.strokeStyle = cssVar('--mdui-color-on-surface');
@@ -1062,13 +1142,15 @@
         ctx.lineTo(nx, h - padB);
         ctx.stroke();
         ctx.setLineDash([]);
-        ctx.fillStyle = hit.seg.color;
-        ctx.beginPath();
-        ctx.arc(nx, y(hit.value), 4.5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = '#fff';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
+        if (!hit.missing) {
+          ctx.fillStyle = hit.seg.color;
+          ctx.beginPath();
+          ctx.arc(nx, y(hit.value), 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#fff';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
       }
 
       // 图例（左上角）：每段颜色 + M 指数
@@ -1112,7 +1194,8 @@
       return lo;
     }
 
-    render(null);
+    // On refresh a retained pointer will render both charts after setup.
+    if (!hoverPointer) render(null);
 
     if (!tipEl) return;
 
@@ -1121,10 +1204,12 @@
       const seg = segments.find(s => (!source || s.exponent === source.seg.exponent) &&
         s.pts.length && time >= s.pts[0][0] && time <= s.pts.at(-1)[0]);
       if (!seg) return null;
+      const gap = inGap(time);
+      if (opts.speed && gap) return { seg, time, missing: true };
       const pts = seg.pts;
       const i = nearestIdx(pts, time);
       const [ts, value] = pts[i];
-      if (ts === time || (!source && !pts[i][3])) return { seg, time: ts, value, estimated: pts[i][3] };
+      if (ts === time || (!source && !gap && !pts[i][3])) return { seg, time: ts, value, estimated: pts[i][3] };
       const [otherT, otherV] = pts[ts < time ? i + 1 : i - 1];
       return { seg, time, value: value + (otherV - value) * (time - ts) / (otherT - ts), estimated: true };
     }
@@ -1138,7 +1223,7 @@
       }
       const { seg, time, value, estimated } = hit;
       const name = seg.exponent != null ? `M${fmtNumCompact(seg.exponent)}` : (opts.label || '');
-      const text = opts.valueFmt ? opts.valueFmt(value) : value.toFixed(2);
+      const text = hit.missing ? '无采样' : opts.valueFmt ? opts.valueFmt(value) : value.toFixed(2);
       tipEl.innerHTML =
         `<div class="tip-title">${esc(fmtDateTime(time))}</div>` +
         `<div class="tip-row"><span class="tip-dot" style="background:${seg.color}"></span>` +

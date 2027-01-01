@@ -319,6 +319,9 @@ test('chart detail reads original points inside the selected worker, exponent an
   const query=params=>fetch('http://127.0.0.1:'+server.address().port+'/api/chart?worker=8&'+params);
   const detail=await (await query('from=11100&to=11200')).json();
   assert.equal(detail.progress.length,101);
+  const buffered=await (await query('from=11100&to=11200&buffer=1&neighbors=1')).json();
+  assert.equal(buffered.progress[0][0],11074);
+  assert.equal(buffered.speed.at(-1)[0],11226);
   assert.equal(detail.speed[50][2],103);
   const narrowed=await (await query('from=11100&to=11200&exponent=101')).json();
   assert.equal(narrowed.speed.length,100);
@@ -376,7 +379,11 @@ test('chart color follows the exponent when preceding tasks leave the viewport',
   assert.deepEqual(tasks.map(color),['#1e88e5','#43a047','#f4511e']);
   assert.equal(tasks.slice(2).map(color)[0],tasks.map(color)[2]);
   assert.equal(color('161050313'),color(161050313));
-  assert.match(js,/segments\.push\(\{ exponent: exp, color: chartColor\(exp\)/);
+  const palette = new Function(js.slice(js.indexOf('const CHART_COLORS'),js.indexOf('function drawLineChart'))+'return chartPalette')();
+  const order = [148834243,145072013,153947153,156167387,148834243];
+  const colors = palette(order);
+  for (let i=1;i<order.length;i++) assert.notEqual(colors.get(order[i-1]),colors.get(order[i]));
+  assert.equal(palette([...order,101]).get(order[1]),colors.get(order[1]));
 });
 
 test('CERT stays in storage but not in PRP plots, including window neighbors and sampled anchors', t => {
@@ -423,13 +430,15 @@ test('clip sparse segments on either edge and across an empty window without joi
 
 test('both chart hovers share a timestamp across widths, refresh, task changes and leave', () => {
   const js = fs.readFileSync(path.join(__dirname,'public/app.js'),'utf8');
-  const ctx = new Proxy({measureText:()=>({width:10}),createLinearGradient:()=>({addColorStop(){}})},
+  let clears = 0, clips = 0;
+  const ctx = new Proxy({clearRect(){clears++;},clip(){clips++;},measureText:()=>({width:10}),createLinearGradient:()=>({addColorStop(){}})},
     {get:(obj,key)=>obj[key]??(()=>{})});
   const canvas = width => ({clientWidth:width,style:{},getContext:()=>ctx,
     getBoundingClientRect:()=>({left:0,top:0,bottom:220,height:220,width})});
   const a=canvas(260), b=canvas(460), tip=()=>({style:{},offsetWidth:100,offsetHeight:40});
   const p=tip(), s=tip();
   const draw = new Function('$',`
+    'use strict';
     const window={}, timeline={generation:0}, chartRange='all', chartRangeMs=()=>Infinity,
       syncTimeline=()=>{}, chartEmptyNote=()=>'', getComputedStyle=()=>({getPropertyValue:()=>''}),
       document={}, fmtDateTime=String, fmtNumCompact=String, fmtClock=String, esc=String;
@@ -441,13 +450,26 @@ test('both chart hovers share a timestamp across widths, refresh, task changes a
   a.onmousemove({clientX:148,clientY:80});
   assert.match(p.innerHTML,/tip-title">50<.*20.00%/);
   assert.match(s.innerHTML,/tip-title">50<.*≈350/);
+  clears = 0;
+  Object.defineProperty(a,'width',{writable:false});
+  Object.defineProperty(b,'height',{writable:false});
   draw(data);
+  assert.equal(clears,2,'one render per chart with a retained hover');
   assert.equal(s.style.display,'block');
+  history.gaps = [[0,100]];
+  draw(data);
+  assert.match(s.innerHTML,/无采样/);
+  assert.doesNotMatch(s.innerHTML,/350/);
+  assert.equal(clips,1);
+  b.onmousemove({clientX:148,clientY:60});
+  assert.match(s.innerHTML,/tip-title">25<.*无采样/);
+  assert.match(p.innerHTML,/tip-title">25<.*≈10.00%/);
   b.onmousemove({clientX:448,clientY:60});
   assert.match(p.innerHTML,/tip-title">100<.*40.00%/);
   b.onmouseleave();
   assert.equal(p.style.display,'none');
   assert.equal(s.style.display,'none');
+  history.gaps=[];
   history.speed.forEach(pt=>pt[2]=103);
   draw(data);
   a.onmousemove({clientX:148,clientY:80});
@@ -455,4 +477,53 @@ test('both chart hovers share a timestamp across widths, refresh, task changes a
   draw({workers:[]});
   assert.equal(p.style.display,'none');
   assert.equal(a.onmousemove,null);
+});
+
+test('raw PRP gaps ignore display decimation and CERT, update incrementally and handle backfill', t => {
+  const db=createHistoryDB(':memory:',root);
+  t.after(()=>db.close());
+  const row=(minute,exponent=101,isCert=false)=>({worker:0,ts:minute*60000,exponent,isCert,
+    iteration:minute+1,percent:minute/2,usPerIter:1000,itersPerSec:1000});
+  db.insertPoints([row(0),row(30),row(50,109,true),row(80),row(90,103)]);
+  const first=db.chartMetadata(0);
+  assert.deepEqual(first,{order:[101,103],gaps:[[1800000,4800000]]});
+  db.insertPoints([row(100,107)]);
+  assert.deepEqual(db.chartMetadata(0).order,[101,103,107]);
+  assert.deepEqual(first.order,[101,103]);
+  db.insertPoints([row(55)]);
+  assert.deepEqual(db.chartMetadata(0).gaps,[]);
+  assert.deepEqual(db.chartMetadata(1),{gaps:[],order:[]});
+});
+
+test('live bounds follow the right edge, preserve history and clamp an expired window',()=>{
+  const js=fs.readFileSync(path.join(__dirname,'public/app.js'),'utf8');
+  const timeline={bounds:[0,1000],view:[600,1000]};
+  const update=new Function('timeline','setWindow',
+    js.slice(js.indexOf('function refreshBounds'),js.indexOf('const hoverCharts'))+'return refreshBounds')(
+      timeline,(v,redraw)=>{assert.equal(redraw,false);timeline.view=v;});
+  update([[0],[1500]]);
+  assert.deepEqual(timeline.view,[1100,1500]);
+  timeline.view=[200,600];
+  update([[100],[1600]]);
+  assert.deepEqual(timeline.bounds,[100,1600]);
+  assert.deepEqual(timeline.view,[200,600]);
+  update([[300],[1800]]);
+  assert.deepEqual(timeline.view,[300,700]);
+  update([[1600],[1800]]);
+  assert.equal(timeline.view,null);
+});
+
+test('wheel, scrollbar and drag keep overlapping samples through successive debounced updates',()=>{
+  const js=fs.readFileSync(path.join(__dirname,'public/app.js'),'utf8');
+  const detail={progress:[[0,0,101],[500,10,101],[1000,20,101]],speed:[[0,380,101],[500,344,101],[1000,360,101]]};
+  const timeline={generation:0,worker:0,detail};
+  const set=new Function('timeline','setTimeout','statusData','chartRange',
+    js.slice(js.indexOf('function setWindow'),js.indexOf('function zoomTimeline'))+'return setWindow')(
+      timeline,()=>0,null,'all');
+  set([100,900]);
+  set([200,800]);
+  assert.equal(timeline.preview,detail);
+  assert.equal(timeline.detail,null);
+  set(null);
+  assert.equal(timeline.preview,null);
 });

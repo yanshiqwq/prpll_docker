@@ -175,13 +175,15 @@ function cachedParse(key, files, fn) {
 }
 
 /** 补全随时间变化的字段（日志年龄、状态、ETA 时刻等），每次请求都重新计算 */
-function finalizeWorker(w) {
+function finalizeWorker(w, containerState) {
   const nowMs = Date.now();
   const lastLogAgoSec = Math.max(0, (nowMs - w.lastLogAt) / 1000);
   let status = 'stopped';
   let statusNote = '未检测到日志';
   if (w.lastLogAt) {
-    if (w.lastLineIsBye) {
+    if (containerState && containerState !== 'running') {
+      statusNote = 'PRPLL 容器未运行（' + containerState + '）';
+    } else if (w.lastLineIsBye) {
       // 日志末尾是 Bye：进程已退出（崩溃或正常停止），容器很可能正在重启
       status = 'stopped';
       statusNote =
@@ -209,7 +211,7 @@ function finalizeWorker(w) {
     running: status === 'running',
     lastLogAgoSec: Math.round(lastLogAgoSec),
     sessionSinceSec: w.sessionStartAt ? Math.max(0, (nowMs - w.sessionStartAt) / 1000) : null,
-    etaAt: w.etaSec != null ? Math.round(nowMs + w.etaSec * 1000) : null,
+    etaSec: w.etaAt == null ? null : Math.max(0, Math.round((w.etaAt - nowMs) / 1000)),
   };
 }
 
@@ -401,7 +403,7 @@ function parseGpuowlLog(name) {
   const percentPerDay =
     usPerIter && progressTotal ? ((86400e6 / usPerIter) / progressTotal) * 100 : null;
   const remaining = iteration != null && progressTotal ? progressTotal - iteration : null;
-  const etaSec = usPerIter && remaining ? (remaining * usPerIter) / 1e6 : lastOk ? lastOk.etaSec : null;
+  const etaSec = usPerIter && remaining != null ? (remaining * usPerIter) / 1e6 : lastOk ? lastOk.etaSec : null;
   // 证明文件进度
   let proofCount = null;
   if (exponent) {
@@ -449,7 +451,7 @@ function parseGpuowlLog(name) {
     itersPerSec: itersPerSec ? +itersPerSec.toFixed(2) : null,
     percent: percent != null ? +percent.toFixed(4) : null,
     percentPerDay: percentPerDay != null ? +percentPerDay.toFixed(2) : null,
-    etaSec: etaSec != null ? Math.round(etaSec) : null,
+    etaAt: etaSec != null && lastProgress?.ts ? Math.round(lastProgress.ts + etaSec * 1000) : null,
     lastOk: lastOk
       ? {
           iteration: lastOk.iteration,
@@ -468,7 +470,7 @@ function parseGpuowlLog(name) {
   };
 }
 
-function parsePrpll() {
+function parsePrpll(containerState) {
   const logs = fs
     .readdirSync(DATA_DIR)
     .filter((f) => /^gpuowl-\d+\.log$/.test(f))
@@ -481,7 +483,7 @@ function parsePrpll() {
       workers: [],
     };
   }
-  const workers = cachedParse('prpll', logs, () => logs.map(parseGpuowlLog).filter(Boolean)).map(finalizeWorker);
+  const workers = cachedParse('prpll', logs, () => logs.map(parseGpuowlLog).filter(Boolean)).map(w => finalizeWorker(w, containerState));
   const statuses = workers.map((w) => w.status);
   let status = statuses.every((s) => s === 'running') ? 'running' : 'warning';
   if (statuses.some((s) => s === 'stopped')) status = 'stopped';
@@ -593,7 +595,7 @@ function parseApnInternal() {
       cur.etaText = etaText.replace(/\s+/g, ' ').trim();
       cur.etaSec = parseDuration(etaText);
       cur.doneDate = doneDate;
-      cur.doneTs = parseIsoTs(doneDate);
+      cur.doneTs = parseIsoTs(doneDate) ?? (ts && cur.etaSec != null ? ts + cur.etaSec * 1000 : null);
       assignments.set(key, cur);
     }
 
@@ -632,13 +634,6 @@ function parseApnInternal() {
   out.assignments = [...assignments.values()]
     .filter((a) => activeExps.has(a.exponent))
     .sort((a, b) => a.exponent - b.exponent);
-  // 队列总耗时：单 worker 顺序执行，取分配中最后完成的那个（max ETA）
-  const queueEtas = out.assignments.map((a) => a.etaSec).filter((v) => v != null);
-  if (queueEtas.length) {
-    const maxSec = Math.max(...queueEtas);
-    out.queueEtaSec = Math.round(maxSec);
-  }
-
   // 最近一行时间
   const lastLine = lines[lines.length - 1];
   const hdr = /^\[(\w+) (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/.exec(lastLine || '');
@@ -663,7 +658,14 @@ function finalizeApn(out) {
     : null;
   next.nextCheckInSec =
     next.nextCheckTs != null ? Math.max(0, Math.round((next.nextCheckTs - nowMs) / 1000)) : null;
-  next.queueEtaAt = next.queueEtaSec != null ? Math.round(nowMs + next.queueEtaSec * 1000) : null;
+  next.assignments = (out.assignments || []).map(a => {
+    if (!a.doneTs) return a;
+    const etaSec = Math.max(0, Math.round((a.doneTs - nowMs) / 1000));
+    return { ...a, etaSec, etaText: etaSec ? fmtDuration(etaSec) : '预计时间已过' };
+  });
+  const deadlines = next.assignments.map(a => a.doneTs).filter(Boolean);
+  next.queueEtaAt = deadlines.length ? Math.max(...deadlines) : null;
+  next.queueEtaSec = next.queueEtaAt ? Math.max(0, Math.round((next.queueEtaAt - nowMs) / 1000)) : null;
 
   if (!next.lastLogAt) {
     next.status = 'stopped';
@@ -710,7 +712,8 @@ function parseIni() {
     const kv = {};
     for (const line of data.text.split('\n')) {
       const m = /^\s*([A-Za-z_][\w]*)\s*=\s*(.*?)\s*$/.exec(line);
-      if (m) kv[m[1]] = m[2];
+      // [Hardware Change] stores previous values; never overwrite live settings.
+      if (m && !Object.hasOwn(kv, m[1])) kv[m[1]] = m[2];
     }
     return {
       username: kv.username || kv.user_name || null,
@@ -1103,10 +1106,10 @@ function syncHistoryFromLogs() {
   }
 }
 
-function buildStatus() {
+async function buildStatus() {
   // 增量导入：把 gpuowl-*.log 新增的进度行写入 SQLite（游标记录偏移，避免重复）
   syncHistoryFromLogs();
-  const prpll = parsePrpll();
+  const prpll = parsePrpll(await tasks.prpllState());
   const prime = parseIni();
   // 工作队列 = worktodo-*.txt + certwork-*.txt（CERT 任务可能尚未被 AutoPrimeNet 移入 worktodo）
   const queue = [
@@ -1477,7 +1480,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/status') {
-      sendJson(res, 200, buildStatus());
+      sendJson(res, 200, await buildStatus());
       return;
     }
 

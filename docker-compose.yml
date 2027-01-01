@@ -24,7 +24,10 @@ services:
       - TZ=Asia/Shanghai
     volumes:
       - gimps-data:/opt/autoprimenet/data
-    command: ["--prpll", "-w", "/opt/autoprimenet/data/", "-l", "prime.ini", "--watch", "--cert-work"]
+    # Optional explicit GPU model for AutoPrimeNet registration. Preserve the INI default when unset.
+    command: >-
+      --prpll -w /opt/autoprimenet/data/ -l prime.ini --watch --cert-work
+      ${PRPLL_GPU_MODEL:+--processor-model "${PRPLL_GPU_MODEL}"}
 
   monitor:
     build: ./monitor

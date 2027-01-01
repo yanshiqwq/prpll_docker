@@ -9,6 +9,7 @@
   const MAX_SNAPSHOT = 2000; // 日志快照保留的最大行数（防止长时间运行内存膨胀）
 
   let statusData = null;
+  let historyKey = null;
   let lastHealth = null;
   let lastPrpllRunning = null;
   let apnNextCheckTs = null;
@@ -254,6 +255,12 @@
     renderResults(s.results);
     renderFiles(s.storage);
     drawCharts(s.prpll);
+    // Both requests can finish first. Avoid rebuilding the table on unrelated polls.
+    const key = JSON.stringify([s.prime?.computerId, s.prime?.cpuBrand, s.historyLocal, s.assignedAt, s.elapsed]);
+    if (key !== historyKey) {
+      historyKey = key;
+      renderMersenne();
+    }
 
     // 梅森素数检测：出现 status=P 的新结果即触发全屏弹窗
     const primeHits = [...(s.results || []), ...(s.historyLocal || [])].filter(
@@ -351,7 +358,7 @@
           ${kvRow('history', '本次运行', w.sessionSinceSec != null ? fmtDur(w.sessionSinceSec) : '—')}
           ${kvRow('restart_alt', '重启次数', fmtNum(w.startCount || 0))}
           ${kvRow('info', '版本', esc(w.version || '—'))}
-          ${kvRow('memory', '环境', esc(w.device || '—'))}
+          ${kvRow('memory', '运行环境', esc(w.device || '—'))}
         </div>`
       );
     } else {
@@ -952,7 +959,10 @@
 
   function renderMersenne() {
     const d = mersenneData;
-    if (!d) return;
+    if (!d) {
+      renderHistoryTable();
+      return;
+    }
 
     if (d.ok) {
       setBadge($('#pnStatus'), 'ok', '已连接');
@@ -972,12 +982,18 @@
 
     const fetchedAgo = d.fetchedAt ? Math.round((Date.now() - d.fetchedAt) / 1000) : null;
     const user = d.username || '—';
-    const summary = d.summary || {};
+    const summary = { ...d.summary, byYear: {} };
+    const { rows, total } = getAllHistoryRows();
+    const certCount = rows.filter(r => r.type === 'CERT').length;
+    summary.total = total;
+    summary.lastResult = null;
+    for (const r of rows) {
+      const year = String(r.date || '').slice(0, 4);
+      if (/^\d{4}$/.test(year)) summary.byYear[year] = (summary.byYear[year] || 0) + 1;
+      if (completionTsOf(r) > (completionTsOf(summary.lastResult || {}) || 0)) summary.lastResult = r;
+    }
     const activeComps = (summary.activeComputers || []).join('、') || '—';
     const allComps = (summary.computers || []).join('、') || '—';
-    // 本地 CERT 历史（PrimeNet 报表不含 CERT，从本地结果统计）
-    const certCount = ((statusData && statusData.historyLocal) || []).filter((r) => /^Cert/i.test(r.worktype || '')).length;
-
     $('#pnBody').innerHTML = `
       <div class="kv-list kv-list--2">
         ${kvRow('person', '用户名', esc(user))}
@@ -985,7 +1001,7 @@
         ${kvRow('dns', 'PrimeNet 时间', esc(d.primeNetTime ? fmtLocal(d.primeNetTime.replace('T', ' ').slice(0, 19)) : '—'))}
         ${kvRow('update', '数据抓取时间', d.fetchedAt ? `${fmtDateTime(d.fetchedAt)}${fetchedAgo != null ? `（${fmtDur(fetchedAgo)} 前）` : ''}` : '—')}
         ${kvRow('verified', '历史结果', `${fmtNum(summary.total || 0)} 条（LL ${fmtNum(summary.ll || 0)} · PRP ${fmtNum(summary.prp || 0)}${certCount ? ' · CERT ' + fmtNum(certCount) : ''}）`)}
-        ${kvRow('event', '最近完成', summary.lastResult ? `M${fmtNum(summary.lastResult.exponent)}（${esc(summary.lastResult.type)} · ${esc(summary.lastResult.date || '')}）` : '—')}
+        ${kvRow('event', '最近完成', summary.lastResult ? `M${fmtNum(summary.lastResult.exponent)}（${esc(summary.lastResult.type)} · ${esc(fmtHistoryDate(summary.lastResult))}）` : '—')}
       </div>
     `;
 
@@ -1063,61 +1079,47 @@
     const assignedAt = (statusData && statusData.assignedAt) || {};
     const localName = localComputerName();
 
-    // 本地结果按指数取最新时间戳（PRPLL 结果时间戳为 UTC），用于补全本机任务的精确完成时间
-    const localByExp = new Map();
-    for (const r of statusData && statusData.historyLocal ? statusData.historyLocal : []) {
-      if (!r.timestamp) continue;
-      const cur = localByExp.get(r.exponent);
-      if (!cur || r.timestamp > cur.timestamp) localByExp.set(r.exponent, r);
+    // Exact copies can occur in both results and results_sent during upload.
+    const local = new Map();
+    for (const r of statusData?.historyLocal || []) {
+      const key = JSON.stringify([r.exponent, r.worktype, r.timestamp, r.res64, r.sha3]);
+      local.set(key, r);
     }
-
-    // PrimeNet 历史（LL / PRP）
-    const primeRows = base.map((r) => {
-      const local = localName ? localByExp.get(r.exponent) : null;
-      const row = {
-        ...r,
-        local: localName ? String(r.computer || '').toLowerCase().includes(localName.toLowerCase()) : false,
-        elapsedSec: elapsed[r.exponent] != null ? elapsed[r.exponent] : null,
-        elapsedNote: null,
-      };
-      // PrimeNet 只给日期时，用本机结果里的精确完成时间（UTC）补全，dateOnly 置 false 走本地时间显示
-      if (local && row.local && local.timestamp) {
-        row.date = local.timestamp;
-        row.dateTs = local.timestamp;
+    const counts = new Map();
+    const certRows = [];
+    for (const r of local.values()) counts.set(r.exponent, (counts.get(r.exponent) || 0) + 1);
+    for (const r of local.values()) {
+      if (!/^Cert/i.test(r.worktype || '')) continue;
+      certRows.push({
+        type: 'CERT', exponent: r.exponent,
+        residue: r.res64 || (r.sha3 ? 'sha3:' + r.sha3.slice(0, 16) : '—'),
+        computer: localName || '本机', software: r.program || '—',
+        date: r.timestamp || '', dateTs: r.timestamp || null, dateOnly: false, local: true,
+        elapsedSec: counts.get(r.exponent) === 1 ? elapsed[r.exponent] ?? null : null,
+      });
+    }
+    const primeRows = base.map(r => {
+      const isLocal = !!localName && String(r.computer || '').toLowerCase() === localName.toLowerCase();
+      const row = { ...r, local: isLocal, elapsedSec: null, elapsedNote: null };
+      if (!isLocal || counts.get(r.exponent) !== 1) return row;
+      const match = [...local.values()].find(v => v.exponent === r.exponent &&
+        String(v.worktype).split('-')[0].toUpperCase() === r.type &&
+        v.res64 && v.res64.toLowerCase() === String(r.residue).toLowerCase() &&
+        v.timestamp?.slice(0, 10) === r.date);
+      if (!match) return row;
+      if (row.dateOnly) {
+        row.dateTs = match.timestamp;
         row.dateOnly = false;
       }
-      // 在线任务：有精确完成时间时，总耗时优先显示"领取任务（PrimeNet 分配）→ 完成"
-      if (!row.dateOnly) {
-        const done = completionTsOf(row);
-        const asg = assignedAt[r.exponent];
-        if (done && asg && done > asg) {
-          row.elapsedSec = Math.round((done - asg) / 1000);
-          row.elapsedNote = '领取任务到完成任务总耗时';
-        }
+      const done = completionTsOf(row);
+      const start = assignedAt[r.exponent];
+      row.elapsedSec = elapsed[r.exponent] ?? null;
+      if (done && start && done > start) {
+        row.elapsedSec = Math.round((done - start) / 1000);
+        row.elapsedNote = '领取任务到完成任务总耗时';
       }
       return row;
     });
-
-    // 本地结果：只取 CERT（LL/PRP 以 PrimeNet 为准），去重取最新一条
-    const certMap = new Map();
-    for (const r of statusData && statusData.historyLocal ? statusData.historyLocal : []) {
-      if (!/^Cert/i.test(r.worktype || '')) continue;
-      if (!certMap.has(r.exponent) || (r.timestamp || '') > (certMap.get(r.exponent).timestamp || '')) {
-        certMap.set(r.exponent, r);
-      }
-    }
-    const certRows = [...certMap.values()].map((r) => ({
-      type: 'CERT',
-      exponent: r.exponent,
-      residue: r.res64 || (r.sha3 ? `sha3:${r.sha3.slice(0, 16)}` : '—'),
-      computer: '本机',
-      software: r.program || '—',
-      date: r.timestamp || '',
-      dateTs: r.timestamp || null, // PRPLL 结果时间戳为 UTC，由 fmtLocal 转为本地显示
-      dateOnly: false,
-      local: true,
-      elapsedSec: elapsed[r.exponent] != null ? elapsed[r.exponent] : null,
-    }));
 
     const rows = [...primeRows, ...certRows];
     return { rows, total: rows.length };
@@ -1138,7 +1140,7 @@
           String(r.date || '').includes(keyword)
         );
       })
-      .sort((a, b) => (b.dateTs || b.date || '').localeCompare(a.dateTs || a.date || ''));
+      .sort((a, b) => (completionTsOf(b) || 0) - (completionTsOf(a) || 0));
   }
 
   function renderHistoryTable() {
@@ -1147,6 +1149,7 @@
     const { total } = getAllHistoryRows();
     const rows = getHistoryRows();
     countEl.textContent = total ? `共 ${total} 条，显示 ${rows.length} 条` : '';
+    if (!mersenneData) countEl.textContent = '正在加载 PrimeNet 历史，当前仅显示本地记录';
     if (!total) {
       body.innerHTML = `<tr class="empty-row"><td colspan="7">暂无数据</td></tr>`;
       return;
@@ -1161,7 +1164,7 @@
           <td><span class="type-badge ${workTypeClass(r.type)}">${esc(workTypeLabel(r.type))}</span></td>
           <td><a class="exp-link" href="https://www.mersenne.org/M${r.exponent}" target="_blank" rel="noopener">M${fmtNum(r.exponent)}</a></td>
           <td class="residue truncate" title="${esc(r.residue || '')}">${esc(r.residue || '—')}</td>
-          <td class="truncate" title="${esc(r.computer || '')}">${esc(r.computer || '—')}${r.local ? ' <span class="tag-local">本机</span>' : ''}</td>
+          <td class="truncate" title="${esc(r.computer || '')}">${esc(r.computer || '—')}${r.local && r.computer !== '本机' ? ' <span class="tag-local">本机</span>' : ''}</td>
           <td class="truncate" title="${esc(r.software || '')}">${esc(r.software || '—')}</td>
           <td class="truncate" title="${esc(fmtHistoryDate(r))}">${esc(fmtHistoryDate(r))}</td>
           <td title="${esc(r.elapsedNote || '')}">${r.elapsedSec != null ? fmtDur(r.elapsedSec) : '—'}</td>

@@ -600,7 +600,22 @@ function getTasksSummary() {
   };
 }
 
+// Only report a definite stop when the target is unambiguous.
+async function prpllState() {
+  try {
+    const filters = PRPLL_CONTAINER ? { name: ['^/' + PRPLL_CONTAINER + '$'] }
+      : { label: ['com.docker.compose.service=prpll'] };
+    const r = await dockerApi('GET', '/containers/json?all=1&filters=' + encodeURIComponent(JSON.stringify(filters)), 1200);
+    if (r.status !== 200) return null;
+    const list = JSON.parse(r.body);
+    return list.length === 1 ? list[0].State : null;
+  } catch {
+    return null;
+  }
+}
+
 module.exports = {
+  prpllState,
   getTasksSummary,
   pauseTask,
   resumeTask,

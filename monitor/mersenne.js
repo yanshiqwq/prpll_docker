@@ -20,7 +20,10 @@ const MAX_RETRIES = 2; // 网络错误 / 5xx 重试次数（4xx 不重试）
 
 let username = '';
 function setUsername(u) {
-  if (u) username = u;
+  if (u && username !== u) {
+    clearCache();
+    username = u;
+  }
 }
 
 const cache = {
@@ -149,22 +152,26 @@ function parseTable(html, expectHeaders) {
   const norm = (s) => clean(s).toLowerCase().replace(/[^a-z]/g, '');
   const expect = expectHeaders.map(norm);
 
+  const records = [];
   for (const t of tables) {
     const rows = [...t.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)].map((x) => x[1]);
     if (!rows.length) continue;
     const headerCells = [...rows[0].matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/g)].map((c) => clean(c[1]));
     const headers = headerCells.map(norm);
     if (!expect.every((h) => headers.includes(h))) continue;
-    return rows.slice(1).map((r) => {
-      const cells = [...r.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((c) => clean(c[1]));
+    records.push(...rows.slice(1).map((r) => {
+      const cells = [...r.matchAll(/<td([^>]*)>([\s\S]*?)<\/td>/g)].map((c, i) => {
+        const stamp = headers[i] === 'datefound' && /\btitle="(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)"/.exec(c[1]);
+        return stamp ? stamp[1] : clean(c[2]);
+      });
       const row = {};
       headers.forEach((h, i) => {
         row[h] = cells[i] != null ? cells[i] : '';
       });
       return row;
-    });
+    }));
   }
-  return [];
+  return records;
 }
 
 /** 抓取当前分配（JSON） */
@@ -189,23 +196,29 @@ async function fetchAssignments(u) {
 
 /** 抓取历史 LL / PRP 结果（HTML 表格 -> 统一记录） */
 async function fetchResults(u) {
-  const common = `user_id=${encodeURIComponent(u)}&ver=1&unv=1&bad=1&fac=1`;
-  const [llRes, prpRes] = await Promise.allSettled([
-    fetchText(`${BASE}/report_ll/?${common}`),
-    fetchText(`${BASE}/report_prp/?${common}`),
-  ]);
-
-  const llRows = llRes.status === 'fulfilled' ? parseTable(llRes.value, [
-    'Exponent', 'User name', 'Computer name', 'Residue', 'Software', 'Date found',
-  ]) : [];
-  const prpRows = prpRes.status === 'fulfilled' ? parseTable(prpRes.value, [
-    'Exponent', 'User name', 'Computer name', 'Residue', 'Software', 'Date found',
-  ]) : [];
-  // 两个页面都失败时抛出（触发上层 stale 降级）；单边失败则返回可用部分
-  if (!llRows.length && !prpRows.length) {
-    const err = llRes.status === 'rejected' ? llRes.reason : prpRes.reason;
-    throw err;
+  const common = 'user_name=' + encodeURIComponent(u) + '&ver=1&unv=1&bad=1&fac=1';
+  async function report(kind, lo = 2, hi = 1999999973) {
+    const range = lo === 2 && hi === 1999999973 ? '' : '&exp_lo=' + lo + '&exp_hi=' + hi;
+    const html = await fetchText(BASE + '/report_' + kind + '/?' + common + range);
+    const input = html.match(/<input\b[^>]*\bname="user_name"[^>]*>/i)?.[0];
+    const selected = input?.match(/\bvalue="([^"]*)"/i)?.[1];
+    if (selected?.toLowerCase() !== u.toLowerCase()) throw new Error(kind + ' 用户筛选未生效');
+    // PrimeNet marks truncated groups with 1000*. Split disjoint exponent ranges.
+    if (/\b1000\*/.test(html)) {
+      if (lo >= hi || range && !html.includes('name="exp_lo" value="' + lo + '"')) {
+        throw new Error(kind + ' 报表被截断');
+      }
+      const mid = Math.floor((lo + hi) / 2);
+      return [...await report(kind, lo, mid), ...await report(kind, mid + 1, hi)];
+    }
+    const rows = parseTable(html, ['Exponent', 'User name', 'Computer name', 'Residue', 'Software', 'Date found']);
+    if (!rows.length && !/<\/form>\s*<\/article>/i.test(html)) throw new Error(kind + ' 报表格式异常');
+    if (rows.some(r => r.username.toLowerCase() !== u.toLowerCase() || !/^\d+$/.test(r.exponent.replace(/\s/g,'')))) {
+      throw new Error(kind + ' 报表包含不匹配的记录');
+    }
+    return rows;
   }
+  const [llRows, prpRows] = await Promise.all([report('ll'), report('prp')]);
 
   const toRecord = (row, type) => {
     const dateCell = row.datefound || '';
@@ -304,7 +317,7 @@ async function getMersenne(force = false) {
       }
       return { ok: false, error: cache.lastError, stale: false, fetchedAt: null };
     } finally {
-      cache.inflight = null;
+      if (gen === cache.generation) cache.inflight = null;
     }
   })();
   return cache.inflight;

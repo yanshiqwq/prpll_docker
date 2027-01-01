@@ -1489,3 +1489,20 @@ body {
   .log-card .log-toolbar { max-height: 48%; }
   #taskFiles, #taskPaused { max-height: 36dvh; }
 }
+
+.time-rail {
+  overflow-x: scroll;
+  overflow-y: hidden;
+  margin: 2px 12px 0 48px;
+  height: 18px;
+  scrollbar-color: rgb(var(--mdui-color-primary)) rgb(var(--mdui-color-surface-container-high));
+}
+.time-rail > div { height: 1px; }
+.time-caption {
+  min-height: 18px;
+  text-align: center;
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  color: rgb(var(--mdui-color-on-surface-variant));
+}
+.chart:focus-visible { outline: 2px solid rgb(var(--mdui-color-primary)); }

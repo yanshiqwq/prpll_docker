@@ -573,9 +573,141 @@
     return '该时间范围暂无数据';
   }
 
+  // Both canvases share one absolute time window. The scrollable element is
+  // only a timeline track, so high zoom never allocates a giant canvas.
+  const timeline = { bounds: null, view: null, detail: null, controls: [], generation: 0 };
+  function zoomWindow(bounds, view, factor, anchor) {
+    const [lo, hi] = bounds;
+    const [a, b] = view || bounds;
+    const span = Math.max(300000, Math.round((b - a) / factor));
+    if (span >= hi - lo) return null;
+    const start = Math.max(lo, Math.min(hi - span, Math.round(a + anchor * (b - a - span))));
+    return [start, start + span];
+  }
+
+  function setWindow(view) {
+    const id = ++timeline.generation;
+    clearTimeout(timeline.timer);
+    timeline.request?.abort();
+    timeline.view = view;
+    timeline.detail = null;
+    timeline.failed = false;
+    if (statusData) drawCharts(statusData.prpll);
+    if (!view) return;
+    const params = new URLSearchParams({ from: view[0], to: view[1], worker: timeline.worker });
+    if (chartRange === 'cur' && timeline.exponent) params.set('exponent', timeline.exponent);
+    timeline.timer = setTimeout(async () => {
+      if (id !== timeline.generation) return;
+      timeline.request = new AbortController();
+      try {
+        const response = await fetch('/api/chart?' + params, { signal: timeline.request.signal, cache: 'no-store' });
+        if (!response.ok) throw Error('HTTP ' + response.status);
+        const data = await response.json();
+        if (id === timeline.generation) timeline.detail = data;
+      } catch (e) {
+        if (id === timeline.generation) timeline.failed = true;
+      }
+      if (id === timeline.generation && statusData) drawCharts(statusData.prpll);
+    }, 100);
+  }
+
+  function zoomTimeline(factor, anchor) {
+    if (!timeline.bounds) return false;
+    const view = zoomWindow(timeline.bounds, timeline.view, factor, Math.max(0, Math.min(1, anchor)));
+    if (String(view) === String(timeline.view)) return false;
+    setWindow(view);
+    return true;
+  }
+
+  function syncTimeline() {
+    const { bounds, view } = timeline;
+    for (const c of timeline.controls) {
+      const { rail, track, text } = c;
+      rail.hidden = !view;
+      if (!bounds || !view) {
+        text.textContent = bounds ? '滚轮缩放 · 双指缩放 · 点击时间范围复位' : '';
+        continue;
+      }
+      const total = bounds[1] - bounds[0];
+      const span = view[1] - view[0];
+      const ratio = total / span;
+      const label = t => fmtDateTime(t).slice(5,16);
+      text.textContent = label(view[0]) + ' – ' + label(view[1]) + ' · ' +
+        Number(ratio.toFixed(1)) + '×' + (timeline.failed ? ' · 明细读取失败' : timeline.detail ? '' : ' · 加载中');
+      track.style.width = Math.min(4000000, Math.ceil(rail.clientWidth * ratio)) + 'px';
+      const max = rail.scrollWidth - rail.clientWidth;
+      const target = Math.round(max * (view[0] - bounds[0]) / (total - span));
+      c.expected = target;
+      if (Math.abs(rail.scrollLeft - target) > 0.5) rail.scrollLeft = target;
+    }
+  }
+
+  function initTimeline(canvas, label) {
+    const rail = document.createElement('div');
+    rail.className = 'time-rail';
+    rail.tabIndex = 0;
+    rail.setAttribute('aria-label', label + '时间轴，左右滚动查看');
+    const track = document.createElement('div');
+    rail.append(track);
+    rail.hidden = true;
+    const text = document.createElement('div');
+    text.className = 'time-caption';
+    canvas.parentElement.after(rail, text);
+    const c = { rail, track, text, expected: 0 };
+    timeline.controls.push(c);
+    rail.addEventListener('scroll', () => {
+      if (!timeline.view || Math.abs(rail.scrollLeft - c.expected) <= 1) return;
+      const [lo, hi] = timeline.bounds;
+      const span = timeline.view[1] - timeline.view[0];
+      const max = rail.scrollWidth - rail.clientWidth;
+      if (max <= 0) return;
+      const fraction = Math.min(1, Math.max(0, rail.scrollLeft / max));
+      const start = Math.round(lo + fraction * (hi - lo - span));
+      setWindow([start, start + span]);
+    });
+    const anchor = x => (x - canvas.getBoundingClientRect().left - 48) / Math.max(1, canvas.clientWidth - 60);
+    canvas.addEventListener('wheel', e => {
+      if (!timeline.bounds || e.ctrlKey || e.metaKey) return;
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        if (timeline.view) {
+          e.preventDefault();
+          rail.scrollLeft += e.deltaX || e.deltaY;
+        }
+        return;
+      }
+      const delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 200 : 1);
+      if (zoomTimeline(Math.exp(-Math.max(-1, Math.min(1, delta / 280))), anchor(e.clientX))) e.preventDefault();
+    }, { passive: false });
+    canvas.tabIndex = 0;
+    canvas.setAttribute('aria-label', label + '，加减键缩放，左右键平移');
+    canvas.addEventListener('keydown', e => {
+      if (['+', '=', '-'].includes(e.key)) {
+        zoomTimeline(e.key === '-' ? 0.5 : 2, 0.5);
+        e.preventDefault();
+      } else if (timeline.view && ['ArrowLeft','ArrowRight'].includes(e.key)) {
+        rail.scrollLeft += (e.key === 'ArrowLeft' ? -1 : 1) * rail.clientWidth / 4;
+        e.preventDefault();
+      }
+    });
+    let distance = 0;
+    const pinch = e => {
+      if (e.touches.length !== 2) { distance = 0; return; }
+      const [a,b] = e.touches;
+      const d = Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY);
+      if (distance && d) zoomTimeline(d/distance, anchor((a.clientX+b.clientX)/2));
+      distance = d;
+      if (e.cancelable) e.preventDefault();
+    };
+    for (const event of ['touchstart','touchmove','touchend','touchcancel']) {
+      canvas.addEventListener(event, pinch, { passive: false });
+    }
+  }
+
   function drawCharts(prpll) {
     const worker = prpll.workers && prpll.workers[0];
     if (!worker) {
+      timeline.bounds = timeline.view = null;
+      syncTimeline();
       drawEmptyChart($('#progressChart'), '暂无数据');
       drawEmptyChart($('#speedChart'), '暂无数据');
       return;
@@ -591,13 +723,28 @@
       speedInRange = speedInRange.filter((p) => p[2] === worker.exponent);
     }
 
+    if (timeline.worker !== worker.worker || chartRange === 'cur' && timeline.exponent !== worker.exponent) {
+      timeline.generation++;
+      timeline.view = timeline.detail = null;
+    }
+    timeline.worker = worker.worker;
+    timeline.exponent = worker.exponent;
+    if (!timeline.view) {
+      timeline.bounds = progInRange.length > 1 && progInRange.at(-1)[0] > progInRange[0][0]
+        ? [progInRange[0][0], progInRange.at(-1)[0]] : null;
+    } else {
+      const inside = p => p[0] >= timeline.view[0] && p[0] <= timeline.view[1];
+      progInRange = timeline.detail?.progress ?? progInRange.filter(inside);
+      speedInRange = timeline.detail?.speed ?? speedInRange.filter(inside);
+    }
+    syncTimeline();
     drawLineChart($('#progressChart'), $('#progressTip'), progInRange, {
       yAuto: true, // 纵轴按数据范围自动缩放（限制在 0~100）
       yMin: 0,
       yMax: 100,
       yFmt: (v) => v.toFixed(0) + '%',
       valueFmt: (v) => v.toFixed(2) + '%',
-      label: worker.exponent ? `M${fmtNumCompact(worker.exponent)}` : '',
+      label: !timeline.view && worker.exponent ? `M${fmtNumCompact(worker.exponent)}` : '',
       emptyText: chartEmptyNote(worker, progInRange),
     });
 
@@ -605,7 +752,8 @@
       yAuto: true, // 纵轴按数据范围自动缩放
       yFmt: (v) => fmtNumCompact(v) + '/s',
       valueFmt: (v) => fmtNumCompact(v) + ' 迭代/秒',
-      label: worker.itersPerSec != null ? `${worker.itersPerSec.toFixed(1)} 迭代/秒` : '',
+      yMin: 0,
+      label: !timeline.view && worker.itersPerSec != null ? `${worker.itersPerSec.toFixed(1)} 迭代/秒` : '',
       emptyText: chartEmptyNote(worker, speedInRange),
       showAvg: true,
     });
@@ -641,6 +789,8 @@
    */
   function drawLineChart(canvas, tipEl, points, opts) {
     const ctx = canvas.getContext('2d');
+    canvas.onmousemove = canvas.onmouseleave = null;
+    if (tipEl) tipEl.style.display = 'none';
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth || canvas.parentElement.clientWidth || 400;
     const h = 220;
@@ -650,7 +800,7 @@
 
     if (!points || points.length < 2) {
       ctx.clearRect(0, 0, w, h);
-      drawEmptyChart(canvas, opts.emptyText || '暂无数据');
+      drawEmptyChart(canvas, timeline.view ? '该时段数据不足，请缩小或左右平移' : opts.emptyText || '暂无数据');
       if (tipEl) tipEl.style.display = 'none';
       return;
     }
@@ -677,8 +827,7 @@
       s.color = CHART_COLORS[i % CHART_COLORS.length];
     });
 
-    const t0 = points[0][0];
-    const t1 = points[points.length - 1][0];
+    const [t0, t1] = timeline.view || timeline.bounds || [points[0][0], points.at(-1)[0]];
     const vals = points.map((p) => p[1]);
     const dataMin = Math.min(...vals);
     const dataMax = Math.max(...vals);
@@ -746,7 +895,9 @@
         ctx.moveTo(xx, padT);
         ctx.lineTo(xx, h - padB);
         ctx.stroke();
-        ctx.fillText(fmtClock(t), xx, h - 8);
+        const tick = span >= 86400e3 ? fmtDateTime(t).slice(5, 10) : fmtClock(t);
+        ctx.textAlign = i === cols ? 'right' : 'center';
+        ctx.fillText(tick, xx, h - 8);
       }
 
       // 平均线：每个任务一条，统一用 tertiary 颜色（对比度更高），只在该任务时间范围内绘制
@@ -850,13 +1001,18 @@
         const name = seg.exponent != null ? `M${fmtNumCompact(seg.exponent)}` : (opts.label || '');
         if (!name) continue;
         const label = `▍${name}`;
+        if (lx + ctx.measureText(label).width > w - padR - 18) {
+          ctx.fillStyle = textColor;
+          ctx.fillText('…', lx, ly);
+          break;
+        }
         ctx.fillStyle = seg.color;
         ctx.fillText(label, lx, ly);
         lx += ctx.measureText(label).width + 12;
         if (lx > w - 40) break;
       }
       // 当前速度等附加标签（右上角）
-      if (opts.label && segments.length <= 1) {
+      if (opts.label && segments.length <= 1 && !opts.label.startsWith("M") && lx + ctx.measureText(opts.label).width < w - padR) {
         ctx.fillStyle = textColor;
         ctx.font = 'bold 11px sans-serif';
         const tw = ctx.measureText(opts.label).width;
@@ -1869,6 +2025,8 @@
   // ---------------------------------------------------------------- 图表时间范围 + 悬浮提示
   /** 图表时间范围切换（两个卡片共用，同步高亮） */
   function initChartRange() {
+    initTimeline($('#progressChart'), '测试进度');
+    initTimeline($('#speedChart'), '计算速度');
     const sync = () => {
       document.querySelectorAll('.chart-range').forEach((g) => {
         g.querySelectorAll('.type-chip').forEach((c) => {
@@ -1880,6 +2038,11 @@
       g.addEventListener('click', (e) => {
         const chip = e.target.closest('.type-chip');
         if (!chip) return;
+        clearTimeout(timeline.timer);
+        timeline.request?.abort();
+        timeline.generation++;
+        timeline.view = timeline.detail = timeline.bounds = null;
+        syncTimeline();
         chartRange = chip.dataset.range;
         sync();
         loadStatus();

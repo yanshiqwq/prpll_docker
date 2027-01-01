@@ -298,3 +298,30 @@ test('external queue replacement after failed resume keeps the original task pau
   assert.deepEqual(queued(),[line('B',103),line()]);
   assert.deepEqual(paused(),[]);
 });
+
+test('zoom keeps the pointer time fixed, clamps at five minutes and restores full range',()=>{
+  const js=fs.readFileSync(path.join(__dirname,'public/app.js'),'utf8');
+  const zoom=new Function(js.slice(js.indexOf('function zoomWindow'),js.indexOf('function setWindow'))+'return zoomWindow')();
+  const bounds=[1000000,4600000];
+  const view=zoom(bounds,null,2,0.25);
+  assert.deepEqual(view,[1450000,3250000]);
+  assert.equal(zoom(bounds,view,0.5,0.25),null);
+  assert.deepEqual(zoom(bounds,null,100,1),[4300000,4600000]);
+  assert.deepEqual(zoom(bounds,view,0.75,0),[1450000,3850000]);
+});
+
+test('chart detail reads original points inside the selected worker, exponent and interval',async t=>{
+  const {server}=require('./server');
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  historyDb.insertPoints(Array.from({length:3000},(_,i)=>({worker:8,ts:10000+i,exponent:i===1150?103:101,
+    iteration:i+1,percent:i/30,usPerIter:1000,itersPerSec:1000})));
+  const query=params=>fetch('http://127.0.0.1:'+server.address().port+'/api/chart?worker=8&'+params);
+  const detail=await (await query('from=11100&to=11200')).json();
+  assert.equal(detail.progress.length,101);
+  assert.equal(detail.speed[50][2],103);
+  const narrowed=await (await query('from=11100&to=11200&exponent=101')).json();
+  assert.equal(narrowed.speed.length,100);
+  assert.equal((await query('from=200&to=100')).status,400);
+  assert.equal((await query('from=1')).status,400);
+});

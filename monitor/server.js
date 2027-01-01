@@ -1504,6 +1504,26 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (pathname === '/api/chart' && req.method === 'GET') {
+      const params = url.searchParams;
+      const from = Number(params.get('from'));
+      const to = Number(params.get('to'));
+      const worker = Number(params.get('worker') || 0);
+      const exponent = params.has('exponent') ? Number(params.get('exponent')) : null;
+      if (!params.has('from') || !params.has('to') || !Number.isSafeInteger(from) ||
+          !Number.isSafeInteger(to) || from < 0 || from >= to || !Number.isSafeInteger(worker) || worker < 0 ||
+          (exponent != null && (!Number.isSafeInteger(exponent) || exponent <= 0))) {
+        sendJson(res, 400, { error: '无效的图表区间' });
+        return;
+      }
+      const opts = { worker, exponent, sinceMs: from, untilMs: to, limit: 900 };
+      sendJson(res, 200, {
+        progress: historyDb.queryPoints(opts, 'progress'),
+        speed: historyDb.queryPoints(opts, 'speed'),
+      });
+      return;
+    }
+
     if (pathname === '/api/status') {
       const range = url.searchParams.get('range');
       sendJson(res, 200, await buildStatus(['cur', '3h', '24h', '7d'].includes(range) ? range : 'all'));

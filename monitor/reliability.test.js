@@ -325,3 +325,46 @@ test('chart detail reads original points inside the selected worker, exponent an
   assert.equal((await query('from=200&to=100')).status,400);
   assert.equal((await query('from=1')).status,400);
 });
+
+test('left drag translates the shared window, preserves zoom, clamps and releases capture',()=>{
+  const js=fs.readFileSync(path.join(__dirname,'public/app.js'),'utf8');
+  const factory=new Function('timeline','window','setWindow','requestAnimationFrame','cancelAnimationFrame',
+    js.slice(js.indexOf('function initChartDrag'),js.indexOf('function setWindow'))+'return initChartDrag');
+  const timeline={bounds:[0,10000],view:null};
+  const win=new EventTarget();
+  const init=factory(timeline,win,view=>{timeline.view=view;},()=>1,()=>{});
+  const chart=()=>{
+    const el=new EventTarget();
+    Object.assign(el,{clientWidth:560,style:{},setPointerCapture(id){this.id=id;},
+      hasPointerCapture(id){return this.id===id;},releasePointerCapture(){this.id=null;}});
+    init(el);
+    return el;
+  };
+  const a=chart(),b=chart();
+  const fire=(target,type,clientX,button=0)=>target.dispatchEvent(Object.assign(new Event(type),
+    {clientX,button,pointerType:'mouse',buttons:type==='pointerup'?0:1,pointerId:1}));
+  fire(a,'pointerdown',100);
+  assert.equal(a.id,undefined);
+  timeline.view=[2000,7000];
+  fire(a,'pointerdown',100,2);
+  assert.equal(a.id,undefined);
+  fire(a,'pointerdown',250);
+  fire(a,'pointermove',150);
+  fire(a,'pointerup',150);
+  assert.deepEqual(timeline.view,[3000,8000]);
+  assert.equal(a.id,null);
+  fire(b,'pointerdown',250);
+  fire(b,'pointerup',350);
+  assert.deepEqual(timeline.view,[2000,7000]);
+  fire(a,'pointerdown',250);
+  fire(a,'pointerup',999);
+  assert.deepEqual(timeline.view,[0,5000]);
+  fire(b,'pointerdown',250);
+  fire(b,'pointerup',-999);
+  assert.deepEqual(timeline.view,[5000,10000]);
+  fire(a,'pointerdown',250);
+  win.dispatchEvent(new Event('blur'));
+  assert.equal(a.id,null);
+  assert.equal(timeline.dragging,false);
+  assert.ok(!js.includes('time-caption'));
+});

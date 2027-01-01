@@ -1498,11 +1498,4 @@ body {
   scrollbar-color: rgb(var(--mdui-color-primary)) rgb(var(--mdui-color-surface-container-high));
 }
 .time-rail > div { height: 1px; }
-.time-caption {
-  min-height: 18px;
-  text-align: center;
-  font-size: 0.74rem;
-  font-variant-numeric: tabular-nums;
-  color: rgb(var(--mdui-color-on-surface-variant));
-}
 .chart:focus-visible { outline: 2px solid rgb(var(--mdui-color-primary)); }

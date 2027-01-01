@@ -585,10 +585,59 @@
     return [start, start + span];
   }
 
-  function setWindow(view) {
+  function initChartDrag(canvas) {
+    let drag = null;
+    let frame = 0;
+    function pan() {
+      frame = 0;
+      if (!drag || !timeline.view || drag.bounds !== timeline.bounds) return;
+      const [lo, hi] = drag.bounds;
+      const offset = Math.round((drag.x - drag.current) * drag.span / drag.width);
+      const start = Math.max(lo, Math.min(hi - drag.span, drag.start + offset));
+      if (start !== timeline.view[0]) setWindow([start, start + drag.span], true);
+    }
+    function finish(e) {
+      if (!drag || (e.pointerId != null && drag.id !== e.pointerId)) return;
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      if (e.type === 'pointerup') {
+        drag.current = e.clientX;
+        pan();
+      }
+      const id = drag.id;
+      drag = null;
+      timeline.dragging = false;
+      if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+      canvas.style.cursor = timeline.view ? 'grab' : 'default';
+    }
+    canvas.addEventListener('pointerdown', e => {
+      if (e.pointerType !== 'mouse' || e.button !== 0 || !timeline.view || timeline.dragging) return;
+      e.preventDefault();
+      canvas.setPointerCapture(e.pointerId);
+      drag = { id: e.pointerId, x: e.clientX, current: e.clientX,
+        width: Math.max(1, canvas.clientWidth - 60), bounds: timeline.bounds,
+        start: timeline.view[0], span: timeline.view[1] - timeline.view[0] };
+      timeline.dragging = canvas;
+      canvas.style.cursor = 'grabbing';
+      canvas.onmouseleave?.();
+    });
+    canvas.addEventListener('pointermove', e => {
+      if (!drag || e.pointerId !== drag.id) return;
+      if (!(e.buttons & 1)) return finish(e);
+      drag.current = e.clientX;
+      if (!frame) frame = requestAnimationFrame(pan);
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      canvas.addEventListener(type, finish);
+    }
+    window.addEventListener('blur', finish);
+  }
+
+  function setWindow(view, panning = false) {
     const id = ++timeline.generation;
     clearTimeout(timeline.timer);
     timeline.request?.abort();
+    timeline.preview = panning ? timeline.detail || timeline.preview : null;
     timeline.view = view;
     timeline.detail = null;
     timeline.failed = false;
@@ -607,7 +656,10 @@
       } catch (e) {
         if (id === timeline.generation) timeline.failed = true;
       }
-      if (id === timeline.generation && statusData) drawCharts(statusData.prpll);
+      if (id === timeline.generation && statusData) {
+        timeline.preview = null;
+        drawCharts(statusData.prpll);
+      }
     }, 100);
   }
 
@@ -622,18 +674,14 @@
   function syncTimeline() {
     const { bounds, view } = timeline;
     for (const c of timeline.controls) {
-      const { rail, track, text } = c;
+      const { rail, track } = c;
       rail.hidden = !view;
-      if (!bounds || !view) {
-        text.textContent = bounds ? '滚轮缩放 · 双指缩放 · 点击时间范围复位' : '';
-        continue;
-      }
+      if (!bounds || !view) continue;
       const total = bounds[1] - bounds[0];
       const span = view[1] - view[0];
       const ratio = total / span;
-      const label = t => fmtDateTime(t).slice(5,16);
-      text.textContent = label(view[0]) + ' – ' + label(view[1]) + ' · ' +
-        Number(ratio.toFixed(1)) + '×' + (timeline.failed ? ' · 明细读取失败' : timeline.detail ? '' : ' · 加载中');
+      rail.setAttribute('aria-label', c.label + '时间轴，' + fmtDateTime(view[0]) + ' 至 ' +
+        fmtDateTime(view[1]) + (timeline.failed ? '，明细读取失败' : ''));
       track.style.width = Math.min(4000000, Math.ceil(rail.clientWidth * ratio)) + 'px';
       const max = rail.scrollWidth - rail.clientWidth;
       const target = Math.round(max * (view[0] - bounds[0]) / (total - span));
@@ -650,11 +698,10 @@
     const track = document.createElement('div');
     rail.append(track);
     rail.hidden = true;
-    const text = document.createElement('div');
-    text.className = 'time-caption';
-    canvas.parentElement.after(rail, text);
-    const c = { rail, track, text, expected: 0 };
+    canvas.parentElement.after(rail);
+    const c = { rail, track, label, expected: 0 };
     timeline.controls.push(c);
+    initChartDrag(canvas);
     rail.addEventListener('scroll', () => {
       if (!timeline.view || Math.abs(rail.scrollLeft - c.expected) <= 1) return;
       const [lo, hi] = timeline.bounds;
@@ -667,7 +714,7 @@
     });
     const anchor = x => (x - canvas.getBoundingClientRect().left - 48) / Math.max(1, canvas.clientWidth - 60);
     canvas.addEventListener('wheel', e => {
-      if (!timeline.bounds || e.ctrlKey || e.metaKey) return;
+      if (!timeline.bounds || e.ctrlKey || e.metaKey || timeline.dragging) return;
       if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
         if (timeline.view) {
           e.preventDefault();
@@ -725,7 +772,7 @@
 
     if (timeline.worker !== worker.worker || chartRange === 'cur' && timeline.exponent !== worker.exponent) {
       timeline.generation++;
-      timeline.view = timeline.detail = null;
+      timeline.preview = timeline.view = timeline.detail = null;
     }
     timeline.worker = worker.worker;
     timeline.exponent = worker.exponent;
@@ -734,8 +781,18 @@
         ? [progInRange[0][0], progInRange.at(-1)[0]] : null;
     } else {
       const inside = p => p[0] >= timeline.view[0] && p[0] <= timeline.view[1];
-      progInRange = timeline.detail?.progress ?? progInRange.filter(inside);
-      speedInRange = timeline.detail?.speed ?? speedInRange.filter(inside);
+      // During a drag, keep the overlapping high-resolution points visible
+      // while the debounced request for the new interval is pending.
+      const visible = (metric, base) => {
+        if (timeline.detail) return timeline.detail[metric];
+        const overlap = timeline.preview?.[metric]?.filter(inside);
+        if (!overlap?.length) return base.filter(inside);
+        const a = overlap[0][0], b = overlap.at(-1)[0];
+        return [...base.filter(p => inside(p) && p[0] < a), ...overlap,
+          ...base.filter(p => inside(p) && p[0] > b)];
+      };
+      progInRange = visible('progress', progInRange);
+      speedInRange = visible('speed', speedInRange);
     }
     syncTimeline();
     drawLineChart($('#progressChart'), $('#progressTip'), progInRange, {
@@ -790,6 +847,7 @@
   function drawLineChart(canvas, tipEl, points, opts) {
     const ctx = canvas.getContext('2d');
     canvas.onmousemove = canvas.onmouseleave = null;
+    canvas.style.cursor = timeline.dragging === canvas ? 'grabbing' : timeline.view ? 'grab' : 'default';
     if (tipEl) tipEl.style.display = 'none';
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth || canvas.parentElement.clientWidth || 400;
@@ -1038,15 +1096,16 @@
     // 悬停交互：垂直虚线 + tooltip（任务名 / 时间 / 各任务纵坐标值）
     if (tipEl) {
       canvas.onmousemove = (e) => {
+        if (timeline.dragging) return;
         const rect = canvas.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         if (mx < padL || mx > w - padR) {
-          canvas.style.cursor = 'default';
+          canvas.style.cursor = timeline.dragging === canvas ? 'grabbing' : timeline.view ? 'grab' : 'default';
           tipEl.style.display = 'none';
           render(null);
           return;
         }
-        canvas.style.cursor = 'crosshair';
+        canvas.style.cursor = timeline.view ? 'grab' : 'crosshair';
         render(mx);
         const hoverT = t0 + ((mx - padL) / iw) * span;
         // 组装 tooltip 内容：同一时间只显示正在执行的那个任务（GPU 单任务）
@@ -1084,7 +1143,7 @@
         tipEl.style.top = Math.max(4, top) + 'px';
       };
       canvas.onmouseleave = () => {
-        canvas.style.cursor = 'default';
+        canvas.style.cursor = timeline.dragging === canvas ? 'grabbing' : timeline.view ? 'grab' : 'default';
         tipEl.style.display = 'none';
         render(null);
       };
@@ -2041,7 +2100,7 @@
         clearTimeout(timeline.timer);
         timeline.request?.abort();
         timeline.generation++;
-        timeline.view = timeline.detail = timeline.bounds = null;
+        timeline.preview = timeline.view = timeline.detail = timeline.bounds = null;
         syncTimeline();
         chartRange = chip.dataset.range;
         sync();

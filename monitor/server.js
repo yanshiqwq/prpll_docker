@@ -161,7 +161,7 @@ function cachedParse(key, files, fn) {
     .map((f) => {
       try {
         const st = fs.statSync(path.join(DATA_DIR, f));
-        return `${f}:${st.size}:${st.mtimeMs}`;
+        return `${f}:${st.ino}:${st.size}:${st.mtimeMs}`;
       } catch (e) {
         return `${f}:missing`;
       }
@@ -218,10 +218,40 @@ function finalizeWorker(w, containerState) {
 /**
  * 解析单个 gpuowl-N.log
  */
+// Resume only at complete line boundaries on a growing file. Check the
+// previous tail as well as the inode to detect truncate-and-regrow cycles.
+const workerCache = new Map();
+function workerDelta(file, prev) {
+  const st = fs.statSync(file);
+  if (prev?.ino === st.ino && st.size > prev.size && st.size - prev.size < MAX_TAIL_BYTES) {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const bytes = Buffer.allocUnsafe(st.size - prev.size + prev.tail.length);
+      const n = fs.readSync(fd, bytes, 0, bytes.length, prev.size - prev.tail.length);
+      if (n === bytes.length && bytes.subarray(0, prev.tail.length).equals(prev.tail)) {
+        const text = bytes.subarray(prev.tail.length).toString('utf8');
+        if (text.endsWith('\n') && !/PRPLL \S+ starting/.test(text) && text.trim()) {
+          return { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino, lines: text.split('\n').filter(Boolean), tail: bytes.subarray(-128), incremental: true };
+        }
+      }
+    } finally { fs.closeSync(fd); }
+  }
+  const data = tailFile(file);
+  if (!data) return null;
+  let text = data.truncated ? data.text.slice(data.text.indexOf('\n') + 1) : data.text;
+  const complete = text.lastIndexOf('\n') + 1;
+  const partial = complete !== text.length;
+  if (partial) text = text.slice(0, complete);
+  const tail = !partial && text.endsWith('\n') ? Buffer.from(text.slice(-128)).subarray(-128) : null;
+  return { ...data, ino: st.ino, tail, lines: text.split('\n').filter(Boolean) };
+}
+
 function parseGpuowlLog(name) {
   const filePath = path.join(DATA_DIR, name);
-  const data = safeReadLines(filePath);
-  if (!data) return null;
+  const prev = workerCache.get(name);
+  const data = workerDelta(filePath, prev);
+  if (!data?.lines.length) { workerCache.delete(name); return null; }
+  const prior = data.incremental ? prev : null;
 
   const worker = { worker: 0 };
   const m = /^gpuowl-(\d+)\.log$/.exec(name);
@@ -232,8 +262,8 @@ function parseGpuowlLog(name) {
 
   // 找最近一次启动标记，确定当前会话
   let sessionStartIdx = -1;
-  let sessionStartAt = null;
-  let startCount = 0;
+  let sessionStartAt = prior?.sessionStartAt ?? null;
+  let startCount = prior?.startCount ?? 0;
   for (let i = lastIdx; i >= 0; i--) {
     const st = /PRPLL (\S+) starting/.exec(lines[i]);
     if (st) {
@@ -248,30 +278,33 @@ function parseGpuowlLog(name) {
   }
 
   // 近 10 分钟内的启动次数（覆盖整个尾部窗口，用于识别崩溃循环）
-  let restartCountRecent = 0;
+  const starts = prior?.starts || [];
   const RECENT_WINDOW_MS = 10 * 60 * 1000;
   const nowMs = Date.now();
   for (const line of lines) {
     if (/PRPLL \S+ starting/.test(line)) {
       const m = /^(\d{8} \d{2}:\d{2}:\d{2})/.exec(line);
       const ts = m ? parseGpuowlTs(m[1]) : null;
-      if (ts && nowMs - ts < RECENT_WINDOW_MS) restartCountRecent++;
+      if (ts && nowMs - ts < RECENT_WINDOW_MS) starts.push(ts);
     }
   }
 
+  const restartCountRecent = starts.filter(t => nowMs - t < RECENT_WINDOW_MS).length;
   const session = sessionStartIdx >= 0 ? lines.slice(sessionStartIdx) : lines;
 
-  let version = null;
-  let device = null;
-  let fft = null;
-  let proofPower = null;
-  let lastProgress = null;   // 最近一条进度/OK 行
-  let lastOk = null;         // 最近 OK 行
-  let currentExponent = null;
-  let byeCount = 0;           // 当前会话内崩溃退出（Bye）次数
-  const warnings = [];
-  const progressHistory = []; // [tsEpoch, percent]
-  const speedHistory = [];    // [tsEpoch, itersPerSec]
+  let { version = null, device = null, fft = null, proofPower = null,
+    lastProgress = null, lastOk = null, currentExponent = null, byeCount = 0 } = prior || {};
+  const warnings = prior?.warnings.slice() || [];
+  const progressHistory = prior?.progressHistory.slice() || [];
+  const speedHistory = prior?.speedHistory.slice() || [];
+  const elapsed = prior?.elapsed || new Map();
+  for (const line of lines) {
+    const m = /^(\d{8} \d{2}:\d{2}:\d{2})\s+(\d+)\s+/.exec(line);
+    if (!m) continue;
+    const span = elapsed.get(m[2]);
+    if (span) span[1] = m[1];
+    else elapsed.set(m[2], [m[1], m[1]]);
+  }
 
   for (const line of session) {
     const tsMatch = /^(\d{8} \d{2}:\d{2}:\d{2})/.exec(line);
@@ -415,22 +448,16 @@ function parseGpuowlLog(name) {
     }
   }
 
-  // 历史：优先从 SQLite 查询（覆盖日志滚动 / 8MB 窗口之外的历史数据），
-  // 查询不到时回退到当前日志解析的点（等距采样到 300 点）
-  let progress = null;
-  let speed = null;
-  if (historyDb) {
-    try {
-      const workerIdx = worker.worker || 0;
-      progress = historyDb.queryPoints({ worker: workerIdx, limit: 600 }, 'progress');
-      speed = historyDb.queryPoints({ worker: workerIdx, limit: 600 }, 'speed');
-    } catch (e) {
-      console.error('[monitor] 查询历史数据库失败:', e.message);
-    }
-  }
-  if (!progress || !progress.length) progress = sample(progressHistory, 300);
-  if (!speed || !speed.length) speed = sample(speedHistory, 300);
-  const history = { progress, speed };
+  // Keep only a bounded fallback if SQLite has no samples.
+  const history = { progress: progressHistory.slice(-300), speed: speedHistory.slice(-300) };
+  if (data.tail) {
+    workerCache.set(name, { ino: data.ino, size: data.size, tail: Buffer.from(data.tail),
+      sessionStartAt, startCount, starts, version, device, fft, proofPower, lastProgress,
+      lastOk, currentExponent, byeCount, warnings, elapsed,
+      progressHistory: history.progress, speedHistory: history.speed });
+  } else workerCache.delete(name);
+  worker.elapsed = Object.fromEntries([...elapsed].filter(([, [a,b]]) => b > a)
+    .map(([exp, [a,b]]) => [exp, (parseGpuowlTs(b) - parseGpuowlTs(a)) / 1000]));
 
   return {
     ...worker,
@@ -470,7 +497,26 @@ function parseGpuowlLog(name) {
   };
 }
 
-function parsePrpll(containerState) {
+const chartCache = new Map();
+function chartHistory(w, range) {
+  const hours = { '3h': 3, '24h': 24, '7d': 168 }[range];
+  const opts = { worker: w.worker, limit: 600 };
+  if (range === 'cur') opts.exponent = w.exponent;
+  if (hours) opts.sinceMs = Date.now() - hours * 3600000;
+  const key = w.worker + '/' + range;
+  const saved = chartCache.get(key);
+  if (saved?.worker === w && (!hours || Date.now() - saved.time < 15000)) return saved.data;
+  const data = {};
+  for (const metric of ['progress', 'speed']) {
+    const rows = historyDb.queryPoints(opts, metric);
+    data[metric] = rows.length ? rows : w.history[metric].filter(p =>
+      (!opts.sinceMs || p[0] >= opts.sinceMs) && (opts.exponent == null || p[2] === opts.exponent));
+  }
+  chartCache.set(key, { worker: w, time: Date.now(), data });
+  return data;
+}
+
+function parsePrpll(containerState, range) {
   const logs = fs
     .readdirSync(DATA_DIR)
     .filter((f) => /^gpuowl-\d+\.log$/.test(f))
@@ -483,7 +529,13 @@ function parsePrpll(containerState) {
       workers: [],
     };
   }
-  const workers = cachedParse('prpll', logs, () => logs.map(parseGpuowlLog).filter(Boolean)).map(w => finalizeWorker(w, containerState));
+  const workers = cachedParse('prpll', logs, () => logs.map(parseGpuowlLog).filter(Boolean)).map(w => {
+    const result = finalizeWorker(w, containerState);
+    try { result.history = chartHistory(w, range); }
+    catch (e) { console.error('历史查询失败', e.message); }
+    return result;
+  });
+  if (!workers.length) return { status: 'stopped', statusNote: '等待完整日志', files: logs.map(fileInfo), workers };
   const statuses = workers.map((w) => w.status);
   let status = statuses.every((s) => s === 'running') ? 'running' : 'warning';
   if (statuses.some((s) => s === 'stopped')) status = 'stopped';
@@ -626,14 +678,7 @@ function parseApnInternal() {
     }
   }
 
-  // 过滤幽灵项：仅保留仍存在于工作文件（worktodo / certwork）的指数，
-  // 取消分配或已完成但残留在日志中的任务不再展示
-  const activeExps = new Set();
-  for (const q of parseWorktodoFiles()) activeExps.add(q.exponent);
-  for (const c of parseCertworkFiles()) activeExps.add(c.exponent);
-  out.assignments = [...assignments.values()]
-    .filter((a) => activeExps.has(a.exponent))
-    .sort((a, b) => a.exponent - b.exponent);
+  out.assignments = [...assignments.values()].sort((a, b) => a.exponent - b.exponent);
   // 最近一行时间
   const lastLine = lines[lines.length - 1];
   const hdr = /^\[(\w+) (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/.exec(lastLine || '');
@@ -873,32 +918,6 @@ function parseAllLocalResults() {
 
 // ---------------------------------------------------------------- 状态汇总
 
-/** 从 gpuowl 日志计算各指数的总耗时（秒）：首次出现到最后一次出现的间隔 */
-function parseElapsedMap() {
-  return cachedParse('elapsed', ['gpuowl-0.log'], () => {
-    const data = safeReadLines(path.join(DATA_DIR, 'gpuowl-0.log'));
-    if (!data) return {};
-    const first = new Map();
-    const last = new Map();
-    for (const line of data.lines) {
-      const tsM = /^(\d{8}) (\d{2}:\d{2}:\d{2})/.exec(line);
-      if (!tsM) continue;
-      const ts = parseGpuowlTs(tsM[0]);
-      const expM = /^\d{8} \d{2}:\d{2}:\d{2}\s+(\d+)\s+/.exec(line);
-      if (!expM) continue;
-      const exp = parseInt(expM[1], 10);
-      if (!first.has(exp)) first.set(exp, ts);
-      last.set(exp, ts);
-    }
-    const out = {};
-    for (const [exp, t0] of first) {
-      const t1 = last.get(exp);
-      if (t1 && t1 > t0) out[exp] = Math.round((t1 - t0) / 1000);
-    }
-    return out;
-  });
-}
-
 // ---------------------------------------------------------------- 领取任务类型 / 存储统计
 
 /** 领取任务类型选项（参考 AutoPrimeNet 官方 WorkPreference 列表，括号内为任务类型数字 ID，desc 为悬停 tooltip 简介） */
@@ -1106,10 +1125,10 @@ function syncHistoryFromLogs() {
   }
 }
 
-async function buildStatus() {
+async function buildStatus(range = 'all') {
   // 增量导入：把 gpuowl-*.log 新增的进度行写入 SQLite（游标记录偏移，避免重复）
   syncHistoryFromLogs();
-  const prpll = parsePrpll(await tasks.prpllState());
+  const prpll = parsePrpll(await tasks.prpllState(), range);
   const prime = parseIni();
   // 工作队列 = worktodo-*.txt + certwork-*.txt（CERT 任务可能尚未被 AutoPrimeNet 移入 worktodo）
   const queue = [
@@ -1140,6 +1159,7 @@ async function buildStatus() {
   // 用工作队列 + 证书队列补全分配信息的任务类型 / AID（CERT 任务在 certwork-*.txt）
   const byExp = new Map(queue.map((q) => [q.exponent, q]));
   const certByExp = new Map(parseCertworkFiles().map((c) => [c.exponent, c]));
+  apn.assignments = apn.assignments.filter(a => byExp.has(a.exponent));
   for (const a of apn.assignments) {
     const q = byExp.get(a.exponent) || certByExp.get(a.exponent);
     if (q) {
@@ -1150,6 +1170,8 @@ async function buildStatus() {
 
   // 时间相关字段（年龄、状态、倒计时）放在配置合并之后计算
   const finalizedApn = finalizeApn(apn);
+  const elapsed = prpll.workers.find(w => w.worker === 0)?.elapsed || {};
+  for (const worker of prpll.workers) delete worker.elapsed;
 
   let health = 'ok';
   if (prpll.status === 'stopped' || finalizedApn.status === 'stopped') health = 'error';
@@ -1169,7 +1191,7 @@ async function buildStatus() {
     assignedAt: parseAssignedAt(),
     files: ['gpuowl-0.log', 'autoprimenet.log', 'worktodo-0.txt', 'worktodo.txt', 'results-0.txt', 'prime.ini', 'config.txt']
       .map(fileInfo),
-    elapsed: parseElapsedMap(),
+    elapsed,
     storage: parseStorage(),
   };
 }
@@ -1480,7 +1502,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/status') {
-      sendJson(res, 200, await buildStatus());
+      const range = url.searchParams.get('range');
+      sendJson(res, 200, await buildStatus(['cur', '3h', '24h', '7d'].includes(range) ? range : 'all'));
       return;
     }
 
@@ -1610,7 +1633,7 @@ server.on('error', (e) => {
   process.exit(1);
 });
 
-server.listen(PORT, HOST, () => {
+if (require.main === module) server.listen(PORT, HOST, () => {
   console.log(`[monitor] GIMPS 监控中心已启动`);
   console.log(`[monitor] 数据目录: ${DATA_DIR}`);
   console.log(`[monitor] 访问地址: http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
@@ -1631,7 +1654,9 @@ server.listen(PORT, HOST, () => {
   }
 });
 
-process.on('SIGINT', () => {
+module.exports = { buildStatus, historyDb, server };
+
+if (require.main === module) process.on('SIGINT', () => {
   console.log('[monitor] 正在退出…');
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1000);

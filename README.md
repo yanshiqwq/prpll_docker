@@ -12,7 +12,7 @@
 ├── AutoPrimeNet/          # AutoPrimeNet 镜像构建
 ├── PRPLL/                 # PRPLL 镜像构建
 ├── monitor/               # 监控面板
-├── data/                  # 数据目录（首次启动后自动生成）
+├── start.sh               # 初始化和启动脚本
 └── docker-compose.yml     # 服务编排
 ```
 
@@ -32,12 +32,14 @@
 
 首次运行时会自动构建镜像并进入 AutoPrimeNet 交互式配置，请按提示填写 PrimeNet 用户名等信息
 
-配置完成后会生成 `data/prime.ini`. 再次运行脚本即以后台方式启动服务
+配置完成后会在 Docker 卷 `gimps-data` 中生成 `prime.ini`。 再次运行脚本即以后台方式启动服务
 
 也可以手动操作：
 
 ```bash
-# 首次配置
+# 首次配置（已有卷会复用）
+docker volume create gimps-data
+docker compose build
 docker compose run --rm autoprimenet --setup --prpll -w /opt/autoprimenet/data/ -l prime.ini
 
 # 启动服务
@@ -51,11 +53,11 @@ docker compose logs -f
 
 | 服务 | 作用 | 网络 |
 | --- | --- | --- |
-| `prpll` | GPU 端执行 PRP 测试，数据目录为 `./data` | 无需网络 |
+| `prpll` | GPU 端执行 PRP 测试，使用 `gimps-data` 卷 | 无需网络 |
 | `autoprimenet` | 从 PrimeNet 领取任务、监测 PRPLL 进度并上报结果 | 正常网络 |
 | `monitor` | 实时监控面板 + 任务队列管理（暂停/恢复/取消/添加/导入） | 正常网络 |
 
-前两个服务共享同一个 `data/` 目录：AutoPrimeNet 负责写入 `worktodo.txt` 并从 `results.txt` 读取结果，PRPLL 负责实际计算
+三个服务共享同一个 `gimps-data` 卷：AutoPrimeNet 负责写入 `worktodo.txt` 并从 `results.txt` 读取结果，PRPLL 负责实际计算
 
 ## 监控面板安全（可选）
 
@@ -70,13 +72,17 @@ docker compose up -d monitor
 
 ## 数据目录
 
-`data/` 首次启动时自动创建，主要文件：
+启动脚本自动创建或复用外部卷 `gimps-data`。多套实例应分别配置独立卷，避免共用队列。主要文件：
 
 - `prime.ini` — AutoPrimeNet 配置（用户名、工作偏好、每轮检查间隔等）
 - `config.txt` — PRPLL 命令行参数（如 `-use INPLACE=1`、`-use CARRY64=1`）
 - `worktodo.txt` / `results.txt` — 待测任务 / 计算结果
 - `<exponent>/` — 各指数的证明文件与临时文件
 - `autoprimenet.log` / `gpuowl-*.log` — 日志，监工用
+
+## 回归测试与镜像发布
+
+使用 Node.js 24 运行 `node --test monitor/*.test.js`，使用 Bash 运行 `bash monitor/deploy.test.sh`。测试使用临时目录和模拟 Docker 命令。PR 和 fix 分支只运行检查。默认分支发布 latest 镜像，版本标签保留语义化版本发布流程。
 
 ## 相关链接
 

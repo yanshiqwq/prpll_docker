@@ -58,74 +58,49 @@ function dockerApi(method, apiPath, timeoutMs = 10000) {
 }
 
 /** 找到 prpll 容器名：优先环境变量，否则按 compose label 查询 */
+async function targetContainer() {
+  const label = ['com.docker.compose.service=prpll'];
+  if (process.env.PRPLL_PROJECT) label.push('com.docker.compose.project=' + process.env.PRPLL_PROJECT);
+  const filters = encodeURIComponent(JSON.stringify({ label }));
+  const r = await dockerApi('GET', '/containers/json?all=1&filters=' + filters, 1500);
+  if (r.status !== 200) throw new Error('Docker API ' + r.status);
+  const list = JSON.parse(r.body).filter(c => !PRPLL_CONTAINER ||
+    c.Names.includes('/' + PRPLL_CONTAINER.replace(/^\//, '')) || c.Id === PRPLL_CONTAINER);
+  if (list.length !== 1 || !list[0].Id) throw new Error('无法唯一确定 PRPLL 容器，未发送信号');
+  return list[0];
+}
+
 async function findPrpllContainer() {
-  if (PRPLL_CONTAINER) return PRPLL_CONTAINER;
-  const filters = encodeURIComponent(JSON.stringify({ label: ['com.docker.compose.service=prpll'] }));
-  // all=1：包含已停止的容器，以便给出更准确的提示
-  const r = await dockerApi('GET', `/containers/json?all=1&filters=${filters}`);
-  if (r.status !== 200) throw new Error(`Docker API ${r.status}`);
-  const list = JSON.parse(r.body || '[]');
-  if (!list.length) return null;
-  const name = list[0].Names[0].replace(/^\//, '');
-  if (!list[0].State || list[0].State !== 'running') {
-    throw new Error(`找到 prpll 容器 ${name}，但它当前未在运行（无法发送停止信号）`);
-  }
-  return name;
+  const c = await targetContainer();
+  if (c.State !== 'running') throw new Error('PRPLL 容器未运行');
+  return c.Id;
 }
 
-async function signalPrpll(signal = 'SIGINT') {
-  const name = await findPrpllContainer();
-  if (!name) {
-    throw new Error('未找到运行中的 prpll 容器（请检查 docker-compose 服务名或设置 PRPLL_CONTAINER）');
-  }
-  const r = await dockerApi('POST', `/containers/${encodeURIComponent(name)}/kill?signal=${signal}`);
-  if (r.status !== 204 && r.status !== 200) {
-    throw new Error(`向容器 ${name} 发送 ${signal} 失败（HTTP ${r.status}）：${r.body.slice(0, 200)}`);
-  }
-  return name;
+async function containerState(id) {
+  const r = await dockerApi('GET', '/containers/' + encodeURIComponent(id) + '/json', 2000);
+  if (r.status !== 200) throw new Error('无法确认容器状态');
+  return JSON.parse(r.body).State;
 }
 
-function readLogTail(filePath, maxBytes = 8192) {
+async function stopWorker() {
   try {
-    const st = fs.statSync(filePath);
-    if (st.size <= maxBytes) return fs.readFileSync(filePath, 'utf8');
-    const fd = fs.openSync(filePath, 'r');
-    const buf = Buffer.alloc(maxBytes);
-    const read = fs.readSync(fd, buf, 0, maxBytes, st.size - maxBytes);
-    fs.closeSync(fd);
-    return buf.toString('utf8', 0, read).slice(buf.toString('utf8', 0, read).indexOf('\n') + 1);
+    const container = await findPrpllContainer();
+    const before = await containerState(container);
+    if (!before.Running || !before.StartedAt) throw new Error('无法确认运行会话');
+    const r = await dockerApi('POST', '/containers/' + encodeURIComponent(container) + '/kill?signal=SIGINT');
+    if (![200, 204].includes(r.status)) throw new Error('发送停止信号失败 HTTP ' + r.status);
+    const deadline = Date.now() + 90000;
+    do {
+      const after = await containerState(container);
+      if (after.Running === false || after.StartedAt && after.StartedAt !== before.StartedAt) {
+        return { ok: true, container, note: '已确认原 PRPLL 会话退出' };
+      }
+      await sleep(1000);
+    } while (Date.now() < deadline);
+    throw new Error('停止信号已发送，未确认原会话退出');
   } catch (e) {
-    return '';
+    return { ok: false, error: e.message };
   }
-}
-
-/** 等待 PRPLL 保存检查点退出（日志出现 "Stopping, please wait.." 或 "Bye"） */
-async function waitForPrpllStop(timeoutMs = 90000) {
-  const start = Date.now();
-  let sawStopping = false;
-  const logFiles = () => {
-    try {
-      return fs
-        .readdirSync(dataPath(''))
-        .filter((f) => /^gpuowl-\d+\.log$/.test(f))
-        .map((f) => dataPath(f));
-    } catch (e) {
-      return [dataPath('gpuowl-0.log')];
-    }
-  };
-  while (Date.now() - start < timeoutMs) {
-    let tailAll = '';
-    for (const fp of logFiles()) tailAll += readLogTail(fp);
-    if (/Stopping, please wait/.test(tailAll)) sawStopping = true;
-    if (sawStopping && /Bye\b/.test(tailAll)) {
-      return { ok: true, note: 'PRPLL 已保存检查点并退出，Docker 将自动重启' };
-    }
-    await sleep(2000);
-  }
-  if (sawStopping) {
-    return { ok: true, note: 'PRPLL 已收到停止信号（检查点保存中），即将重启' };
-  }
-  throw new Error('未检测到 PRPLL 停止信号（请确认 docker.sock 已挂载且 PRPLL 容器在运行）');
 }
 
 // ---------------------------------------------------------------- 文件锁（与 AutoPrimeNet 兼容）
@@ -158,18 +133,54 @@ async function withLock(filePath, fn) {
 
 // ---------------------------------------------------------------- 状态文件
 
-function readState() {
+// Same-directory replacement prevents truncated queue/state files on write failure.
+function atomicWrite(file, text, beforeCommit) {
+  const tmp = file + '.' + process.pid + '.tmp';
   try {
-    const s = JSON.parse(fs.readFileSync(dataPath(STATE_FILE), 'utf8'));
-    if (!Array.isArray(s.paused)) s.paused = [];
-    return s;
-  } catch (e) {
-    return { paused: [] };
+    const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : 0o600;
+    fs.writeFileSync(tmp, text, { flush: true, mode });
+    if (beforeCommit) beforeCommit(fs.statSync(tmp).ino);
+    fs.renameSync(tmp, file);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   }
 }
 
+function readState() {
+  let state;
+  try {
+    state = JSON.parse(fs.readFileSync(dataPath(STATE_FILE), 'utf8'));
+  } catch (e) {
+    if (e.code === 'ENOENT') return { paused: [] };
+    throw e;
+  }
+  if (!Array.isArray(state.paused)) throw new Error('暂停列表格式错误');
+  // A move commits at the atomic queue rename. Recover an interrupted final
+  // state write without replaying an append or deleting a different AID.
+  if (state.pending) {
+    const { item, resuming, nextInode } = state.pending;
+    const file = dataPath(item.file);
+    const committed = fs.existsSync(file) && fs.statSync(file).ino === nextInode;
+    const present = committed ? resuming : readLines(file).some(l => l.trim() === item.line);
+    state.paused = state.paused.filter(p => p.line !== item.line);
+    if (!present) state.paused.push(item);
+    delete state.pending;
+  }
+  return state;
+}
+
 function writeState(state) {
-  fs.writeFileSync(dataPath(STATE_FILE), JSON.stringify(state, null, 2));
+  atomicWrite(dataPath(STATE_FILE), JSON.stringify(state, null, 2));
+}
+
+function moveTask(state, item, lines) {
+  const resuming = state.paused.some(p => p.line === item.line);
+  writeLines(dataPath(item.file), lines, nextInode => {
+    writeState({ ...state, pending: { item, resuming, nextInode } });
+  });
+  // A pending record is already durable. Finish cleanup on the next mutation
+  // if the disk fills between the two renames.
+  try { writeState(readState()); } catch (e) { console.warn('暂停状态待恢复', e.message); }
 }
 
 /** 状态文件读写加锁，避免并发暂停/恢复互相覆盖 */
@@ -233,8 +244,8 @@ function readLines(filePath) {
   }
 }
 
-function writeLines(filePath, lines) {
-  fs.writeFileSync(filePath, lines.join('\n') + (lines.length ? '\n' : ''));
+function writeLines(filePath, lines, beforeCommit) {
+  atomicWrite(filePath, lines.join('\n') + (lines.length ? '\n' : ''), beforeCommit);
 }
 
 /** 所有队列文件中的任务（含解析信息） */
@@ -258,20 +269,16 @@ function findTask(exponent) {
   return tasks.find((t) => t.exponent === exponent) || null;
 }
 
-function removeLineFromFile(file, exponent) {
-  const filePath = dataPath(file);
-  const lines = readLines(filePath);
-  const hit = lines.find((l) => {
-    const p = parseLine(l);
-    return p && p.exponent === exponent;
-  });
-  if (!hit) return null;
-  const next = lines.filter((l) => {
-    const p = parseLine(l);
-    return !(p && p.exponent === exponent);
-  });
-  writeLines(filePath, next);
-  return hit;
+function withoutTask(task) {
+  const lines = readLines(dataPath(task.file));
+  const matches = listAllTasks().filter(t => t.exponent === task.exponent);
+  if (matches.length !== 1 || matches[0].file !== task.file || matches[0].line !== task.line) {
+    throw new Error('任务不存在、重复或已变化，请刷新');
+  }
+  const index = lines.findIndex(l => l.trim() === task.line);
+  if (index < 0) throw new Error('任务已变化');
+  lines.splice(index, 1);
+  return lines;
 }
 
 function appendLineToFile(file, line) {
@@ -292,32 +299,14 @@ async function pauseTask(exponent, immediate = false) {
         if (state.paused.some((p) => p.exponent === exponent)) {
           throw new Error(`指数 ${exponent} 已在暂停列表中`);
         }
-        const removed = removeLineFromFile(task.file, exponent);
-        if (removed) {
-          state.paused.push({
-            line: removed,
-            file: task.file,
-            exponent,
-            type: parseLine(removed)?.type || '?',
-            pausedAt: new Date().toISOString(),
-          });
-          writeState(state);
-        }
+        const item = { line: task.line, file: task.file, exponent, type: task.type, pausedAt: new Date().toISOString() };
+        moveTask(state, item, withoutTask(task));
       })
     );
   } catch (e) {
     return { ok: false, error: String(e.message || e) };
   }
-  let prpll = null;
-  if (immediate) {
-    try {
-      const container = await signalPrpll('SIGINT');
-      const stop = await waitForPrpllStop();
-      prpll = { ok: true, container, note: stop.note };
-    } catch (e) {
-      prpll = { ok: false, error: String(e.message || e) };
-    }
-  }
+  const prpll = immediate ? await stopWorker() : null;
   return { ok: true, exponent, action: 'paused', prpll };
 }
 
@@ -331,9 +320,10 @@ async function resumeTask(exponent) {
         const state = readState();
         const idx = state.paused.findIndex((p) => p.exponent === exponent);
         if (idx < 0) throw new Error(`指数 ${exponent} 不在暂停列表中`);
-        appendLineToFile(item.file, state.paused[idx].line);
-        state.paused.splice(idx, 1);
-        writeState(state);
+        if (findTask(exponent) || state.paused[idx].line !== item.line || state.paused[idx].file !== item.file) {
+          throw new Error('任务已存在或已变化，请刷新');
+        }
+        moveTask(state, item, [...readLines(dataPath(item.file)), item.line]);
       })
     );
   } catch (e) {
@@ -350,6 +340,10 @@ async function cancelTask(exponent, unreserve = false, immediate = false) {
   const file = (task && task.file) || (pausedIdx >= 0 ? state.paused[pausedIdx].file : null);
   if (!line) return { ok: false, error: `队列与暂停列表中都未找到指数 ${exponent}` };
 
+  if (listAllTasks().filter(t => t.exponent === exponent).length +
+      state.paused.filter(t => t.exponent === exponent).length !== 1) {
+    return { ok: false, error: '同指数任务不唯一，未取消' };
+  }
   const parsed = parseLine(line);
 
   // 先取消 PrimeNet 分配，成功后才删除本地任务行，避免留下"僵尸分配"
@@ -373,10 +367,11 @@ async function cancelTask(exponent, unreserve = false, immediate = false) {
   try {
     await withLock(dataPath(file), () =>
       withStateLock(() => {
-        if (task) removeLineFromFile(file, exponent);
+        if (task) writeLines(dataPath(file), withoutTask(task));
         const st = readState();
         const idx = st.paused.findIndex((p) => p.exponent === exponent);
-        if (idx >= 0) {
+        if (!task && (idx < 0 || st.paused[idx].line !== line)) throw new Error('暂停任务已变化');
+        if (!task && idx >= 0) {
           st.paused.splice(idx, 1);
           writeState(st);
         }
@@ -387,25 +382,7 @@ async function cancelTask(exponent, unreserve = false, immediate = false) {
   }
 
   // 立即生效：发 SIGINT（PRPLL 保存检查点退出，Docker 自动重启），等待停止确认
-  let prpll = null;
-  if (immediate) {
-    try {
-      const container = await signalPrpll('SIGINT');
-      prpll = { ok: true, container };
-    } catch (e) {
-      prpll = { ok: false, error: String(e.message || e) };
-    }
-  }
-  if (prpll) {
-    if (prpll.ok) {
-      try {
-        const stop = await waitForPrpllStop();
-        prpll.note = stop.note;
-      } catch (e) {
-        prpll.note = String(e.message || e);
-      }
-    }
-  }
+  const prpll = immediate ? await stopWorker() : null;
   return { ok: true, exponent, action: 'cancelled', primeNet, prpll };
 }
 
@@ -418,38 +395,30 @@ async function addTasks(rawLines) {
     .map((l) => l.trim())
     .filter(Boolean);
 
-  const valid = [];
+  const added = [];
   const invalid = [];
-  for (const l of cleaned) {
-    const p = parseLine(l);
-    if (!p) {
-      invalid.push(l);
-      continue;
-    }
-    if (findTask(p.exponent)) {
-      invalid.push(l + '（指数已存在）');
-      continue;
-    }
-    valid.push(l);
+  // Keep the same lock order as pause/resume. Recheck all queues after acquiring
+  // the shared state lock, including earlier entries of this same submission.
+  for (const file of ['worktodo-0.txt', 'certwork-0.txt']) {
+    const batch = cleaned.filter(l => (parseLine(l)?.type === 'CERT') === file.startsWith('cert'));
+    if (!batch.length) continue;
+    await withLock(dataPath(file), () => withStateLock(() => {
+      const seen = new Set([...listAllTasks(), ...readState().paused].map(t => t.exponent));
+      const lines = [];
+      for (const line of batch) {
+        const parsed = parseLine(line);
+        if (!parsed || seen.has(parsed.exponent)) {
+          invalid.push(parsed ? line + '（指数已存在）' : line);
+          continue;
+        }
+        seen.add(parsed.exponent);
+        lines.push(line);
+      }
+      if (lines.length) appendLineToFile(file, lines.join('\n'));
+      added.push(...lines);
+    }));
   }
-
-  if (valid.length) {
-    // 按类型拆分：CERT 写 certwork-0.txt，其余（PRP/PRPDC/LL 等）写 worktodo-0.txt，
-    // 避免混写导致 AutoPrimeNet 误解析
-    const certLines = valid.filter((l) => parseLine(l)?.type === 'CERT');
-    const workLines = valid.filter((l) => parseLine(l)?.type !== 'CERT');
-    if (workLines.length) {
-      await withLock(dataPath('worktodo-0.txt'), () => {
-        appendLineToFile('worktodo-0.txt', workLines.join('\n'));
-      });
-    }
-    if (certLines.length) {
-      await withLock(dataPath('certwork-0.txt'), () => {
-        appendLineToFile('certwork-0.txt', certLines.join('\n'));
-      });
-    }
-  }
-  return { ok: true, added: valid, invalid };
+  return { ok: true, added, invalid };
 }
 
 // ---------------------------------------------------------------- 一键导入 PrimeNet 分配
@@ -568,13 +537,8 @@ async function importFromPrimeNet(selectedExponents) {
     ? prep.candidates.filter((c) => selected.has(c.exponent))
     : prep.candidates;
 
-  const added = [];
-  for (const c of toImport) {
-    await withLock(dataPath('worktodo-0.txt'), () => {
-      appendLineToFile('worktodo-0.txt', c.line);
-    });
-    added.push({ exponent: c.exponent, type: c.type, line: c.line });
-  }
+  const result = await addTasks(toImport.map(c => c.line));
+  const added = toImport.filter(c => result.added.includes(c.line));
   return { ok: true, added, candidates: prep.candidates, totalAssignments: prep.totalAssignments };
 }
 
@@ -603,12 +567,7 @@ function getTasksSummary() {
 // Only report a definite stop when the target is unambiguous.
 async function prpllState() {
   try {
-    const filters = PRPLL_CONTAINER ? { name: ['^/' + PRPLL_CONTAINER + '$'] }
-      : { label: ['com.docker.compose.service=prpll'] };
-    const r = await dockerApi('GET', '/containers/json?all=1&filters=' + encodeURIComponent(JSON.stringify(filters)), 1200);
-    if (r.status !== 200) return null;
-    const list = JSON.parse(r.body);
-    return list.length === 1 ? list[0].State : null;
+    return (await targetContainer()).State;
   } catch {
     return null;
   }

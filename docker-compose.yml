@@ -40,6 +40,7 @@ services:
       - TZ=Asia/Shanghai
       - DATA_DIR=/data
       - MONITOR_TOKEN=${MONITOR_TOKEN:-}
+      - PRPLL_PROJECT=${COMPOSE_PROJECT_NAME}
       - PRPLL_CONTAINER=${PRPLL_CONTAINER:-}
     volumes:
       - gimps-data:/data

@@ -18,7 +18,7 @@
   let mersenneLoaded = false;
   let histTypeFilter = 'ALL';
   let tasksData = null;
-  let tasksLoaded = false;
+  let taskRequest = 0;
   let cancelTarget = null;
   let pauseTarget = null;
   let pendingCancel = null;
@@ -223,9 +223,13 @@
   // ---------------------------------------------------------------- 状态渲染
   async function loadStatus(manual = false) {
     try {
-      const res = await fetch('/api/status', { cache: 'no-store' });
+      const range = chartRange;
+      const res = await fetch('/api/status?range=' + range, { cache: 'no-store' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      statusData = await res.json();
+      const next = await res.json();
+      if (range !== chartRange) return;
+      statusData = next;
+      if ($('#mainTabs').value === 'tasks') loadTasks();
       renderAll();
       if (manual && window.mdui && mdui.snackbar) {
         mdui.snackbar({ message: `已刷新（${fmtClock(statusData.generatedAt)}）` });
@@ -1221,26 +1225,29 @@
 
   // ---------------------------------------------------------------- 任务队列管理
   async function loadTasks() {
+    const id = ++taskRequest;
     try {
       const res = await fetch('/api/tasks', { cache: 'no-store' });
-      tasksData = await res.json();
-      tasksLoaded = true;
+      const data = await res.json();
+      if (id !== taskRequest) return;
+      if (!data.ok) throw new Error(data.error || '队列不可用');
+      tasksData = data;
       renderTasks();
     } catch (e) {
+      if (id !== taskRequest) return;
       const box = $('#taskFiles');
       if (box) box.innerHTML = `<div class="empty">无法获取任务队列：${esc(e.message)}</div>`;
     }
   }
 
-  function runningExponent() {
-    const w = statusData && statusData.prpll && statusData.prpll.workers && statusData.prpll.workers[0];
-    return w && w.exponent ? w.exponent : null;
+  function runningWorker(exp) {
+    return statusData?.prpll?.workers?.find(w => w.running && w.exponent === exp);
   }
 
   /** 生成任务的进度/状态信息块（用于取消任务 / 取消 PrimeNet 分配对话框） */
   function taskProgressHtml(exp) {
-    const w = statusData && statusData.prpll && statusData.prpll.workers && statusData.prpll.workers[0];
-    const isRunning = w && w.exponent === exp;
+    const w = runningWorker(exp);
+    const isRunning = !!w;
     const paused = tasksData && (tasksData.paused || []).some((p) => p.exponent === exp);
     const assign = statusData && statusData.apn && statusData.apn.assignments.find((a) => a.exponent === exp);
     const q = statusData && statusData.queue && statusData.queue.find((x) => x.exponent === exp);
@@ -1280,7 +1287,7 @@
   }
 
   function taskRowHtml(t, actions, running) {
-    const isRunning = running && t.exponent === running;
+    const isRunning = running && !t.pausedAt && running.has(t.exponent);
     const bitsText =
       t.type === 'CERT'
         ? t.bits != null
@@ -1302,7 +1309,7 @@
   function renderTasks() {
     const d = tasksData;
     if (!d || !d.ok) return;
-    const running = runningExponent();
+    const running = new Set((statusData?.prpll?.workers || []).filter(w => w.running).map(w => w.exponent));
     const all = d.files.reduce((acc, f) => acc.concat(f.lines.map((l) => ({ ...l }))), []);
     const paused = d.paused || [];
     $('#taskCount').textContent = `队列 ${all.length} 个 · 已暂停 ${paused.length} 个`;
@@ -1476,7 +1483,7 @@
       const exp = parseInt(btn.dataset.exp, 10);
       if (action === 'pause') {
         pauseTarget = { exponent: exp };
-        const isRunning = exp === runningExponent();
+        const isRunning = !!runningWorker(exp);
         $('#pauseTaskInfo').innerHTML =
           `确定暂停 <b>M${fmtNum(exp)}</b> 吗？将从工作队列移除并加入暂停列表。` +
           (isRunning ? '<br><b>该任务正在运行</b>，默认在完成当前指数后才生效。' : '<br>该任务尚未运行，暂停立即生效。');
@@ -1489,7 +1496,7 @@
         loadTasks();
       } else if (action === 'cancel') {
         cancelTarget = { exponent: exp };
-        const isRunning = exp === runningExponent();
+        const isRunning = !!runningWorker(exp);
         $('#cancelTaskInfo').innerHTML =
           `确定取消 <b>M${fmtNum(exp)}</b> 吗？将从工作队列中移除。` +
           (isRunning ? '<br><b>该任务正在运行</b>，默认在完成当前指数后才生效。' : '') +
@@ -1620,7 +1627,7 @@
     // 懒加载：首次进入账户 / 历史 / 任务页时拉取
     $('#mainTabs').addEventListener('change', () => {
       const v = $('#mainTabs').value;
-      if (v === 'tasks' && !tasksLoaded) loadTasks();
+      if (v === 'tasks') loadTasks();
       if ((v === 'account' || v === 'history') && !mersenneLoaded) loadMersenne(false);
       // 打开日志页时自动滚动到底部（面板刚显示时滚动才有布局）
       if (v === 'prpll-log' && $('#prpllAutoScroll').checked) {
@@ -1845,7 +1852,7 @@
         if (!chip) return;
         chartRange = chip.dataset.range;
         sync();
-        if (statusData) drawCharts(statusData.prpll);
+        loadStatus();
       });
     });
     sync();

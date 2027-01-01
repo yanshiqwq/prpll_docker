@@ -68,6 +68,7 @@ class HistoryDB {
       );
       CREATE INDEX IF NOT EXISTS idx_prp_points_ts ON prp_points(ts);
       CREATE INDEX IF NOT EXISTS idx_prp_points_worker_ts ON prp_points(worker, ts);
+      CREATE INDEX IF NOT EXISTS idx_worker_exp_ts ON prp_points(worker, exponent, ts);
       CREATE INDEX IF NOT EXISTS idx_prp_points_exp_ts ON prp_points(exponent, ts);
       -- 幂等导入：同一点重复扫描时跳过（解析器升级后可安全全量回扫）
       CREATE UNIQUE INDEX IF NOT EXISTS idx_prp_points_unique ON prp_points(ts, worker, exponent, iteration);
@@ -136,48 +137,36 @@ class HistoryDB {
       return 0; // 文件不存在
     }
     const cursor = this.getCursor(file);
-    // 强制全量 / 游标不存在（首次）/ 文件被截断或轮转时从 0 开始
-    const start = forceFull || (cursor && size >= cursor.offset ? cursor.offset : 0);
-    if (start === size && !forceFull) return 0; // 无新增
-    const readStart = forceFull ? 0 : start;
-
-    // 分块读取，避免超大日志一次性载入内存
-    const rows = [];
-    const CHUNK = 1024 * 1024; // 1MB
+    let pos = !forceFull && cursor && size >= cursor.size ? cursor.offset : 0;
+    if (pos === size && cursor?.size === size) return 0;
     const fd = fs.openSync(filePath, 'r');
-    let pos = readStart;
-    let pending = ''; // 跨块的行缓冲
-    while (pos < size) {
-      const len = Math.min(CHUNK, size - pos);
-      const buf = Buffer.alloc(len);
-      let off = 0;
-      while (off < len) {
-        const n = fs.readSync(fd, buf, off, len - off, pos + off);
-        if (n <= 0) break;
-        off += n;
-      }
-      pos += off;
-      pending += buf.toString('utf8', 0, off);
-      let nl;
-      while ((nl = pending.indexOf('\n')) >= 0) {
-        const line = pending.slice(0, nl);
-        pending = pending.slice(nl + 1);
-        if (line) {
+    let complete = pos;
+    let total = 0;
+    try {
+      const buf = Buffer.allocUnsafe(Math.min(1024 * 1024, size - pos));
+      let pending = Buffer.alloc(0);
+      while (pos < size) {
+        const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
+        if (!n) break; // Truncated during the read. Retry next poll.
+        pos += n;
+        const bytes = pending.length ? Buffer.concat([pending, buf.subarray(0, n)]) : buf.subarray(0, n);
+        const end = bytes.lastIndexOf(10) + 1;
+        pending = Buffer.from(bytes.subarray(end));
+        if (!end) continue;
+        const rows = [];
+        for (const line of bytes.toString('utf8', 0, end).split('\n')) {
           const row = parseProgressLine(line, worker);
           if (row) rows.push(row);
         }
+        this.insertPoints(rows);
+        total += rows.length;
+        complete = pos - pending.length;
       }
+    } finally {
+      fs.closeSync(fd);
     }
-    fs.closeSync(fd);
-    // 最后一段无换行符的残留内容也尝试解析（可能是被截断的完整行）
-    if (pending) {
-      const row = parseProgressLine(pending, worker);
-      if (row) rows.push(row);
-    }
-
-    if (rows.length) this.insertPoints(rows);
-    this.setCursor(file, size, size);
-    return rows.length;
+    this.setCursor(file, complete, size);
+    return total;
   }
 
   /** 是否已初始化（存在任意已导入的进度点） */
@@ -234,30 +223,25 @@ class HistoryDB {
       sql += ` AND ts <= ?`;
       args.push(untilMs);
     }
-    // 等距采样（按指数分组）：长 PRP 任务不会把短任务（如 CERT）的点稀释到不足 2 个，
-    // 保证每个任务在图表上都能画出折线；总量仍受 limit 预算约束。
-    const cap = Math.max(limit * 4, 5000);
-    sql += ` ORDER BY ts DESC LIMIT ?`;
-    args.push(cap);
-    const stmt = this.db.prepare(sql);
-    const all = stmt.all(...args).reverse(); // 转回时间升序
-
-    const groups = new Map();
-    for (const r of all) {
-      const v = metric === 'speed' ? r.iters_per_sec : r.percent;
-      if (v == null) continue;
-      const pt = [r.ts, v, r.exponent];
-      const list = groups.get(r.exponent) || [];
-      list.push(pt);
-      groups.set(r.exponent, list);
+    const field = metric === 'speed' ? 'iters_per_sec' : 'percent';
+    sql += ' AND ' + field + ' IS NOT NULL';
+    const asc = sql + ' ORDER BY ts ASC LIMIT ?';
+    const points = this.db.prepare(asc).all(...args, limit + 1);
+    const tuple = r => [r.ts, r[field], r.exponent];
+    if (points.length <= limit) return points.map(tuple);
+    // Seek by indexed time across the entire requested interval. Never build
+    // a JS array containing the full history just to draw a 600-point chart.
+    const first = points[0];
+    const last = this.db.prepare(sql + ' ORDER BY ts DESC LIMIT 1').get(...args);
+    const seek = this.db.prepare(sql + ' AND ts >= ? ORDER BY ts ASC LIMIT 1');
+    const out = [tuple(first)];
+    for (let i = 1; i < limit - 1; i++) {
+      const ts = first.ts + Math.round(i * (last.ts - first.ts) / (limit - 1));
+      if (ts <= out.at(-1)[0]) continue;
+      const hit = seek.get(...args, ts);
+      if (hit && hit.ts < last.ts) out.push(tuple(hit));
     }
-    const out = [];
-    const maxPerExp = Math.max(10, Math.floor(limit / Math.max(1, groups.size)));
-    for (const list of groups.values()) {
-      const sampled = list.length <= maxPerExp ? list : this.sample(list, maxPerExp);
-      out.push(...sampled);
-    }
-    out.sort((a, b) => a[0] - b[0]);
+    if (limit > 1) out.push(tuple(last));
     return out;
   }
 

@@ -1,0 +1,191 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const http = require('node:http');
+const { EventEmitter } = require('node:events');
+const { createHistoryDB } = require('./db');
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gimps-test-'));
+process.env.DATA_DIR = root;
+process.env.PRPLL_PROJECT = 'unit';
+process.env.PRPLL_CONTAINER = '';
+process.env.DOCKER_SOCKET = path.join(root, 'absent.sock');
+const tasks = require('./tasks');
+const { buildStatus, historyDb } = require('./server');
+const file = name => path.join(root,name);
+const work = file('worktodo-0.txt');
+const state = file('.monitor-queue.json');
+const gpu = file('gpuowl-0.log');
+const line = (id='A',exp=101) => 'PRP='+id.repeat(32)+',1,2,'+exp+',-1,79,0';
+const progress = '20270102 02:57:00 161050313 116840000 123456789abcdef0 2679\n';
+const queued = () => fs.readFileSync(work,'utf8').split('\n').filter(Boolean);
+const paused = () => tasks.getTasksSummary().paused.map(p=>p.line);
+test.beforeEach(() => {
+  fs.writeFileSync(work, '');
+  fs.writeFileSync(state, '{"paused":[]}');
+});
+test.after(() => {
+  historyDb.close();
+  fs.rmSync(root,{recursive:true,force:true});
+});
+
+test('duplicate batch, concurrent submissions, and paused assignments cannot collide', async () => {
+  const batch = await tasks.addTasks([line(),line('B')]);
+  assert.equal(batch.added.length,1);
+  assert.equal(batch.invalid.length,1);
+  assert.ok((await tasks.pauseTask(101)).ok);
+  assert.equal((await tasks.addTasks(line('B'))).added.length,0);
+  assert.ok((await tasks.resumeTask(101)).ok);
+  await Promise.all([tasks.addTasks(line('C',103)),tasks.addTasks(line('D',103))]);
+  assert.equal(queued().length,2);
+  fs.appendFileSync(work,line('B')+'\n');
+  assert.equal((await tasks.pauseTask(101)).ok,false);
+  assert.equal((await tasks.cancelTask(101)).ok,false);
+  assert.equal(queued().length,3);
+});
+for (const resuming of [false,true]) {
+  for (const failAt of [1,2,3]) {
+    test((resuming?'resume':'pause')+' interrupted at rename '+failAt,async t=>{
+      await tasks.addTasks(line());
+      if(resuming) await tasks.pauseTask(101);
+      const rename=fs.renameSync;
+      let calls=0;
+      t.mock.method(fs,'renameSync',(...args)=>{
+        if (++calls===failAt) throw Object.assign(new Error('simulated disk full'),{code:'ENOSPC'});
+        return rename(...args);
+      });
+      const result=await (resuming?tasks.resumeTask(101):tasks.pauseTask(101));
+      assert.equal(calls,failAt);
+      assert.equal(result.ok,failAt===3);
+      assert.deepEqual([...queued(),...paused()],[line()]);
+      assert.equal(queued().length,Number(resuming === (failAt===3)));
+    });
+  }
+}
+test('corrupt pause state never silently clears the queue',async()=>{
+  fs.writeFileSync(work,line()+'\n');
+  fs.writeFileSync(state,'{');
+  assert.equal((await tasks.pauseTask(101)).ok,false);
+  assert.deepEqual(queued(),[line()]);
+});
+
+test('short read terminates without cursor loss, split lines and rescans are idempotent',t=>{
+  const db=createHistoryDB(':memory:',root);
+  t.after(()=>db.close());
+  const name='gpuowl-1.log';
+  fs.writeFileSync(file(name),progress.slice(0,30));
+  assert.equal(db.importLog(name,1),0);
+  assert.equal(db.getCursor(name).offset,0);
+  fs.appendFileSync(file(name),progress.slice(30));
+  const read = fs.readSync;
+  let calls=0;
+  const mock=t.mock.method(fs,'readSync',(...args)=>{
+    if(++calls>1) throw Error('read loop did not terminate');
+    return 0;
+  });
+  assert.equal(db.importLog(name,1),0);
+  mock.mock.restore();
+  assert.equal(db.importLog(name,1),1);
+  db.importLog(name,1,true);
+  assert.equal(db.stats().count,1);
+  fs.writeFileSync(file(name),'');
+  db.importLog(name,1);
+  assert.equal(db.getCursor(name).offset,0);
+});
+test('chart includes both endpoints and applies worker, exponent and time filters before sampling',t=>{
+  const db=createHistoryDB(':memory:',root);
+  t.after(()=>db.close());
+  db.insertPoints(Array.from({length:10000},(_,i)=>({worker:0,ts:i+1,exponent:i<9000?101:103,
+    iteration:i+1,percent:i/100,usPerIter:1000,itersPerSec:1000})));
+  const all=db.queryPoints({limit:600},'progress');
+  assert.deepEqual([all[0][0],all.at(-1)[0],all.length],[1,10000,600]);
+  const early=db.queryPoints({exponent:101,sinceMs:25,untilMs:8500,limit:50},'speed');
+  assert.deepEqual([early[0][0],early.at(-1)[0],early.length],[25,8500,50]);
+  assert.equal(db.queryPoints({worker:2},'speed').length,0);
+});
+test('status recomputes ETA for queue-only changes, handles append and restart',async()=>{
+  fs.writeFileSync(work,line()+'\n');
+  fs.writeFileSync(file('autoprimenet.log'),'[MainThread 2027-01-02 01:00:00.001] INFO: Sending expected completion date for M101: 1d (2027-01-03 01:00:00)\n');
+  fs.writeFileSync(gpu,progress);
+  const initial=await buildStatus('all');
+  assert.ok(initial.apn.queueEtaAt);
+  fs.writeFileSync(work,'');
+  fs.appendFileSync(gpu,progress.replace('02:57','02:58').replace('116840','116860'));
+  const next=await buildStatus('cur');
+  assert.equal(next.apn.queueEtaAt,null);
+  assert.equal(next.apn.assignments.length,0);
+  assert.equal(next.prpll.workers[0].iteration,116860000);
+  assert.equal(next.prpll.workers[0].history.progress.length,2);
+  fs.writeFileSync(work,line()+'\n');
+  fs.appendFileSync(gpu,'20270102 02:59:00 PRPLL test starting\n');
+  const restart=await buildStatus();
+  assert.equal(restart.prpll.workers[0].iteration,null);
+  assert.equal(restart.apn.queueEtaAt,initial.apn.queueEtaAt);
+});
+
+function dockerMock(t, count, changed) {
+  const paths=[];
+  let reads=0;
+  t.mock.method(http,'request',(opts,cb)=>{
+    paths.push(opts.path);
+    const req=new EventEmitter();
+    req.end=()=>{
+      const res=new EventEmitter();
+      res.statusCode=200;
+      cb(res);
+      const body=opts.path.startsWith('/containers/json') ?
+        Array.from({length:count},(_,i)=>({Id:'worker'+i,State:'running',Names:['/gpu'+i]})):
+        {State:{Running:true,StartedAt:++reads>2 && changed?'new':'old'}};
+      res.emit('data',JSON.stringify(body));
+      res.emit('end');
+    };
+    return req;
+  });
+  return paths;
+}
+test('ambiguous container cannot receive a signal',async t=>{
+  const paths=dockerMock(t,2,false);
+  await tasks.addTasks(line());
+  const result=await tasks.pauseTask(101,true);
+  assert.equal(result.prpll.ok,false);
+  assert.match(decodeURIComponent(paths[0]),/com.docker.compose.project=unit/);
+  assert.equal(paths.length,1);
+});
+test('old Bye alone cannot confirm a stop, require a new container session',async t=>{
+  fs.writeFileSync(gpu,'Stopping, please wait\nBye\n');
+  const paths=dockerMock(t,1,true);
+  await tasks.addTasks(line());
+  const r=await tasks.pauseTask(101,true);
+  assert.equal(r.prpll.ok,true);
+  assert.equal(paths.filter(p=>p.endsWith('/worker0/json')).length,2);
+  assert.ok(paths.includes('/containers/worker0/kill?signal=SIGINT'));
+});
+
+test('task tab polls again and renders only live workers, including worker 1',async()=>{
+  const src=fs.readFileSync(path.join(__dirname,'public/app.js'),'utf8');
+  const part=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
+  const fields={mainTabs:{value:'tasks'}};
+  const $=id=>fields[id.slice(1)]??={};
+  const data={prpll:{workers:[{running:false,exponent:101},{running:true,exponent:103}]}};
+  let polls=0;
+  const fetch=async url=>({ok:true,json:async()=>url.startsWith('/api/status')?data:
+    {ok:true,files:[{file:'worktodo',lines:[{exponent:101},{exponent:103}]}],paused:[],tick:++polls}});
+  const api=new Function('$','fetch','renderAll','esc','fmtNum','workTypeClass','workTypeLabel','aidHtml',
+    'let statusData,tasksData,taskRequest=0,chartRange="cur";'+
+    part('async function loadStatus','function renderAll')+
+    part('async function loadTasks','function taskProgressHtml')+
+    part('function taskRowHtml','async function apiTask')+
+    ';return {loadStatus,runningWorker}')($,fetch,()=>{},String,String,String,String,()=> '');
+  await api.loadStatus();
+  await new Promise(setImmediate);
+  assert.equal(api.runningWorker(101),undefined);
+  assert.equal(api.runningWorker(103).exponent,103);
+  assert.match(fields.taskFiles.innerHTML,/M103<span class="running-tag"/);
+  data.prpll.workers[1].running=false;
+  await api.loadStatus();
+  await new Promise(setImmediate);
+  assert.equal(polls,2);
+  assert.doesNotMatch(fields.taskFiles.innerHTML,/running-tag/);
+});

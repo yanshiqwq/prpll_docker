@@ -368,3 +368,13 @@ test('left drag translates the shared window, preserves zoom, clamps and release
   assert.equal(timeline.dragging,false);
   assert.ok(!js.includes('time-caption'));
 });
+
+test('chart color follows the exponent when preceding tasks leave the viewport',()=>{
+  const js=fs.readFileSync(path.join(__dirname,'public/app.js'),'utf8');
+  const color=new Function(js.slice(js.indexOf('const CHART_COLORS'),js.indexOf('function drawLineChart'))+'return chartColor')();
+  const tasks=[149747537,166895219,161050313];
+  assert.deepEqual(tasks.map(color),['#1e88e5','#43a047','#f4511e']);
+  assert.equal(tasks.slice(2).map(color)[0],tasks.map(color)[2]);
+  assert.equal(color('161050313'),color(161050313));
+  assert.match(js,/segments\.push\(\{ exponent: exp, color: chartColor\(exp\)/);
+});

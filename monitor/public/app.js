@@ -836,7 +836,14 @@
   }
 
   /** 图表多任务调色板（深浅主题下均清晰） */
-  const CHART_COLORS = ['#1e88e5', '#43a047', '#f4511e', '#8e24aa', '#00897b', '#c0ca33', '#6d4c41', '#3949ab', '#d81b60', '#00acc1'];
+  const CHART_COLORS = ['#f4511e', '#8e24aa', '#00897b', '#1e88e5', '#c0ca33', '#43a047', '#6d4c41', '#3949ab', '#d81b60', '#00acc1'];
+
+  // Assign by exponent, independent of segment order, zoom and visible range.
+  // Use the high bits so that odd exponents can reach all ten palette slots.
+  function chartColor(exponent) {
+    const fraction = (Math.imul(Number(exponent), 0x9e3779b1) >>> 0) / 0x100000000;
+    return CHART_COLORS[Math.floor(fraction * CHART_COLORS.length)];
+  }
 
   /**
    * 绘制折线图，支持按任务（指数）分段、不同颜色、悬停提示。
@@ -878,12 +885,9 @@
       if (last && last.exponent === exp) {
         last.pts.push([p[0], p[1]]);
       } else {
-        segments.push({ exponent: exp, pts: [[p[0], p[1]]] });
+        segments.push({ exponent: exp, color: chartColor(exp), pts: [[p[0], p[1]]] });
       }
     }
-    segments.forEach((s, i) => {
-      s.color = CHART_COLORS[i % CHART_COLORS.length];
-    });
 
     const [t0, t1] = timeline.view || timeline.bounds || [points[0][0], points.at(-1)[0]];
     const vals = points.map((p) => p[1]);
